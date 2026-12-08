@@ -4,20 +4,42 @@
 
 ## 1. Summary
 
-A small, end-to-end sample showing how an enterprise service migrates from
-classical RSA/ECC cryptography to NIST-standardized post-quantum algorithms,
-while keeping classical algorithms in place for interoperability and defense in
-depth. The project ships three runnable capabilities:
+A small, end-to-end sample showing how an enterprise service migrates **from**
+classical RSA/ECC cryptography **to** NIST-standardized post-quantum algorithms,
+keeping classical algorithms in place through the cutover for interoperability
+and defense in depth. The three capabilities map directly to the three things a
+real migration has to move:
 
-1. **Hybrid TLS 1.3** using the `X25519MLKEM768` key-exchange group.
-2. **Document signing** using ML-DSA-65 with a detached-signature envelope.
-3. **A crypto-provider abstraction** so the KEM and signature backends can be
-   swapped (software library, OpenSSL 3.5, HSM/KMS) without touching call sites.
+1. **Hybrid TLS 1.3** using the `X25519MLKEM768` key-exchange group — migration
+   of the *confidentiality* path. The sample also lets the server present an
+   **RSA-3072** or **ECDSA-P256** cert so a reviewer can see that *server
+   authentication* is still classical even when the KEM is hybrid.
+2. **Document signing** that produces multi-signature envelopes, so one document
+   can be signed with RSA-PSS-3072 (phase 0), co-signed with ML-DSA-65 (phase 1
+   dual), or signed with ML-DSA-65 alone (phase 2) — and a verifier chooses the
+   policy (`any` / `all` / `pqc-required`) that matches the phase it is in.
+3. **A crypto-provider abstraction** that treats classical algorithms
+   (RSA-PSS-3072, Ed25519) and post-quantum ones (ML-KEM-768, ML-DSA-65) as
+   interchangeable through the same interface, so a call site changes
+   algorithm without changing shape.
 
 The motivating scenarios are financial applications subject to long-dated
 confidentiality requirements and confidential-computing workloads where the
 threat model already assumes adversarial network and partial host access. Both
 make "harvest now, decrypt later" (HNDL) a concrete, near-term risk.
+
+### Migration phases this sample walks
+
+| Phase | Document signing            | Verifier policy       | TLS KEM             | TLS cert    |
+|-------|-----------------------------|-----------------------|---------------------|-------------|
+| 0     | RSA-PSS-3072 only           | `any`                 | X25519 only         | RSA-3072    |
+| 1     | RSA-PSS-3072 **+** ML-DSA-65 | `all` (strict dual)   | hybrid, X25519 fb   | RSA or ECDSA |
+| 2     | ML-DSA-65 only              | `pqc-required`        | hybrid only         | ECDSA-P256  |
+
+Phase 0 is the "before" state everyone is in today. Phase 2 is the end state.
+Phase 1 is where every running production system spends 1–3 years during the
+transition — and is the hardest to get right, which is why the sample makes
+that phase a first-class, testable thing.
 
 ## 2. Goals and non-goals
 
@@ -172,65 +194,81 @@ schedule — no changes to the key schedule itself.
 - Malformed PQC key_share (wrong length, zero bytes) must surface as a TLS
   alert, not a panic.
 
-## 6. Capability 2 — ML-DSA document signing
+## 6. Capability 2 — Document signing across the migration
 
 ### What we build
 
-- `pqc-sign --key signer.key --out doc.sig document.pdf`
-- `pqc-verify --pubkeys keys.d/ doc.sig document.pdf`
+- `pqc-sign --alg {RSA-PSS-3072|Ed25519|ML-DSA-65} [--append] ... FILE`
+- `pqc-verify --policy {any|all|pqc-required} --pubkeys DIR ... FILE`
 
-We sign with **ML-DSA-65**. The input is any byte stream; signing hashes it
-with SHA-256 first only to size-bound the message passed to ML-DSA. (ML-DSA
-takes arbitrary-length messages, so this is a convenience, not a security
-requirement.)
+`pqc-sign` writes a new envelope with one signature, or (with `--append`)
+adds a signature to an existing envelope at `--out`. The latter is how
+phase-1 cosigning works: the classical signer runs first, then the PQC
+signer re-opens the envelope and appends.
 
-### Envelope format
-
-Signatures are detached and stored next to the document. The signature file is
-a small CBOR map:
+### Envelope format (v2, multi-signature)
 
 ```
 {
-  "v":       1,                       ; envelope version
-  "alg":     "ML-DSA-65",
-  "kid":     "<32-byte SHA-256 of signer's ML-DSA public key, hex>",
-  "ts":      "<RFC 3339 UTC timestamp>",
-  "sig":     <3309-byte ML-DSA signature, binary>,
-  "ctx":     "pqc-migration-sample/v1"  ; domain-separation context
+  v:    2,                          ; envelope version
+  ts:   "<RFC 3339 UTC timestamp>",
+  sigs: [
+    {
+      alg: "ML-DSA-65" | "RSA-PSS-3072" | "Ed25519",
+      kid: "<sha256(public-key-bytes) hex>",
+      sig: <binary signature>,
+      ctx: "pqc-migration-sample/v1",
+    },
+    ... (more records; one per co-signer)
+  ],
 }
 ```
 
-The `ctx` string is bound into the signature using ML-DSA's context argument
-(FIPS 204 §5.2). This prevents a signature made for this project from being
-replayed as a signature for a different application that happens to accept
-ML-DSA-65.
+`ctx` is a domain-separation context. For ML-DSA-65 it is passed natively
+(FIPS 204 ctx argument). For RSA-PSS and Ed25519 the stdlib provider
+binds ctx via a FIPS-204-shaped prefix (`0x00 || len(ctx) || ctx || msg`),
+so every algorithm agrees on what "ctx = pqc-migration-sample/v1" means.
 
-### Verification path
+### Verification policies
 
-1. Parse envelope, reject unknown `v` or `alg`.
-2. Look up public key by `kid` in the supplied keyring directory (one file per
-   key, filename is `kid`). Unknown `kid` → exit with a distinct non-zero code.
-3. Verify ML-DSA signature over the raw document bytes with the given `ctx`.
-4. Print `OK  kid=… alg=ML-DSA-65  signed_at=…` on success.
+The policy flag mirrors the migration phase the deployment is in:
 
-Key rotation is handled by the keyring: a verifier trusts every public key in
-the directory. There is deliberately no revocation list — this is a sample, not
-a PKI. The design doc for a production deployment would add OCSP or a signed
-revocation log; see §10.
+- `any` — at least one signature must validate against a trusted key.
+  Phase 0 → 1 rollout: deployments that have not finished rolling out the
+  PQC cosigner yet still accept classical-only documents.
+- `all` — every signature in the envelope must validate, and every `kid`
+  must be in the keyring. Strict dual-trust mode for high-value documents
+  during the cutover.
+- `pqc-required` — at least one PQC signature must validate. Phase 2
+  onward: a document whose only valid signature is RSA is rejected,
+  even if that RSA key is trusted. This is the lever that turns off
+  classical acceptance without needing a flag day.
+
+### Key management
+
+Trust is expressed as a directory of public-key files, filename = `kid`.
+A verifier trusts every file in it. No revocation list, no PKI — those
+are production concerns called out in §10, not what this sample shows.
 
 ### Demonstration artifacts
 
-- `make sign-demo` round-trips a sample PDF and prints the verification
-  transcript.
-- A negative-test suite: tampered document byte, tampered signature byte,
-  wrong `ctx`, wrong `kid`, truncated envelope — each must fail verification
-  with a distinct exit code.
+- `make sign-demo` round-trips a sample document with ML-DSA-65 and
+  cross-verifies through both providers.
+- `make migrate-demo` walks the three phases above with actual commands,
+  producing each envelope and running each policy. Phase 0 under
+  `pqc-required` **fails** (and the demo asserts that failure); phase 1
+  under `all` passes with both signatures validating; phase 2 passes
+  under `pqc-required` with ML-DSA alone.
+- `test/migration/migration_test.go` runs the same three phases as a unit
+  test, plus two negative cases (tampered document, untrusted key).
 
 ## 7. Capability 3 — Crypto-provider abstraction
 
 ### Interfaces
 
-Two interfaces, deliberately small. In Go:
+Two interfaces, deliberately small. The same ones serve classical and
+post-quantum algorithms — that is what makes the abstraction a *migration*
+lever and not just a PQC wrapper. In Go:
 
 ```go
 package pqc
@@ -255,11 +293,25 @@ type Provider interface {
 }
 ```
 
+Algorithm names are first-class strings, covering both halves of the
+migration:
+
+```go
+const (
+    AlgMLKEM768   = "ML-KEM-768"
+    AlgMLDSA65    = "ML-DSA-65"
+    AlgRSAPSS3072 = "RSA-PSS-3072"
+    AlgEd25519    = "Ed25519"
+)
+
+func IsPQC(alg string) bool // used by the pqc-required verifier policy
+```
+
 A global registry maps provider names to constructors:
 
 ```go
-pqc.Register("stdlib", newStdlibProvider)   // crypto/mlkem, crypto/mldsa
-pqc.Register("liboqs", newLiboqsProvider)   // CGo → liboqs
+pqc.Register("stdlib", newStdlibProvider)   // crypto/mlkem + classical + CIRCL mldsa
+pqc.Register("circl",  newCirclProvider)    // CIRCL for both PQC algs
 pqc.Register("kms",    newKMSProvider)      // stub that returns NotImplemented
 ```
 

@@ -1,5 +1,8 @@
 // Package envelope defines the CBOR signature envelope used by pqc-sign
-// and pqc-verify. The format is described in DESIGN.md §6.
+// and pqc-verify. Each envelope carries N signatures over the same document:
+// one signature expresses "signed by X with algorithm A", and N signatures
+// let a document be verified under several migration policies — belt-and-
+// braces, strict dual, or PQC-required-at-least-one. See DESIGN.md §6.
 package envelope
 
 import (
@@ -12,44 +15,77 @@ import (
 	"github.com/fxamacker/cbor/v2"
 )
 
-// Version is the only envelope version this build understands.
-const Version = 1
+// Version is the envelope format version. v2 added the Sigs array;
+// v1 (single-signature) envelopes are no longer accepted.
+const Version = 2
 
 // DefaultCtx is the domain-separation context bound into every signature
-// made by this project (FIPS 204 ctx argument). Changing this string
-// invalidates every existing signature.
+// made by this project. For ML-DSA-65 it is passed as the FIPS 204 ctx
+// argument natively; for classical algorithms the stdlib provider binds
+// it via a FIPS-204-shaped prefix. Changing this string invalidates every
+// existing signature.
 const DefaultCtx = "pqc-migration-sample/v1"
 
-// Envelope is the on-disk representation of a detached signature.
-type Envelope struct {
-	V   int    `cbor:"v"`
+// SigRecord is one signature inside an envelope.
+type SigRecord struct {
 	Alg string `cbor:"alg"`
 	Kid string `cbor:"kid"`
-	Ts  string `cbor:"ts"`
 	Sig []byte `cbor:"sig"`
 	Ctx string `cbor:"ctx"`
 }
 
-// KeyID returns the hex-encoded SHA-256 of a public key.
+// Envelope is the on-disk CBOR representation of a detached signature set.
+type Envelope struct {
+	V    int         `cbor:"v"`
+	Ts   string      `cbor:"ts"`
+	Sigs []SigRecord `cbor:"sigs"`
+}
+
+// KeyID returns the hex-encoded SHA-256 of a public-key encoding. It is
+// stable for one serialization format; keys that round-trip through a
+// different format (e.g. PKCS#1 vs SPKI) will have different kids.
 func KeyID(pub []byte) string {
 	sum := sha256.Sum256(pub)
 	return hex.EncodeToString(sum[:])
 }
 
-// New builds an envelope for a freshly made signature.
-func New(alg string, pub, sig []byte, ctx string) *Envelope {
-	return &Envelope{
-		V:   Version,
+// NewRecord builds a SigRecord for a freshly made signature.
+func NewRecord(alg string, pub, sig []byte, ctx string) SigRecord {
+	return SigRecord{
 		Alg: alg,
 		Kid: KeyID(pub),
-		Ts:  time.Now().UTC().Format(time.RFC3339),
 		Sig: sig,
 		Ctx: ctx,
 	}
 }
 
-// Marshal serializes the envelope to CBOR bytes suitable for writing to disk.
+// New builds a single-signature envelope. Call Append to add more.
+func New(rec SigRecord) *Envelope {
+	return &Envelope{
+		V:    Version,
+		Ts:   time.Now().UTC().Format(time.RFC3339),
+		Sigs: []SigRecord{rec},
+	}
+}
+
+// Append adds a SigRecord to the envelope, refusing a duplicate kid.
+// It also refreshes the timestamp.
+func (e *Envelope) Append(rec SigRecord) error {
+	for _, s := range e.Sigs {
+		if s.Kid == rec.Kid && s.Alg == rec.Alg {
+			return fmt.Errorf("envelope: already contains a %s signature for kid %s", rec.Alg, rec.Kid)
+		}
+	}
+	e.Sigs = append(e.Sigs, rec)
+	e.Ts = time.Now().UTC().Format(time.RFC3339)
+	return nil
+}
+
+// Marshal serializes the envelope.
 func (e *Envelope) Marshal() ([]byte, error) {
+	if len(e.Sigs) == 0 {
+		return nil, errors.New("envelope: must contain at least one signature")
+	}
 	return cbor.Marshal(e)
 }
 
@@ -62,14 +98,19 @@ func Unmarshal(data []byte) (*Envelope, error) {
 	if e.V != Version {
 		return nil, fmt.Errorf("envelope: unsupported version %d (want %d)", e.V, Version)
 	}
-	if e.Alg == "" {
-		return nil, errors.New("envelope: missing alg")
+	if len(e.Sigs) == 0 {
+		return nil, errors.New("envelope: no signatures")
 	}
-	if e.Kid == "" {
-		return nil, errors.New("envelope: missing kid")
-	}
-	if len(e.Sig) == 0 {
-		return nil, errors.New("envelope: missing signature bytes")
+	for i, s := range e.Sigs {
+		if s.Alg == "" {
+			return nil, fmt.Errorf("envelope: sig[%d]: missing alg", i)
+		}
+		if s.Kid == "" {
+			return nil, fmt.Errorf("envelope: sig[%d]: missing kid", i)
+		}
+		if len(s.Sig) == 0 {
+			return nil, fmt.Errorf("envelope: sig[%d]: missing signature bytes", i)
+		}
 	}
 	return &e, nil
 }

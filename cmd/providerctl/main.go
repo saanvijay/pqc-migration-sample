@@ -52,6 +52,12 @@ func cmdList() {
 	}
 }
 
+// signatureAlgs enumerates the signature algorithms this project knows
+// about. selftest/bench iterate it and skip algs a given provider refuses.
+func signatureAlgs() []string {
+	return []string{pqc.AlgRSAPSS3072, pqc.AlgEd25519, pqc.AlgMLDSA65}
+}
+
 func cmdSelftest(target string) {
 	targets := targetsOrAll(target)
 	for _, name := range targets {
@@ -68,48 +74,62 @@ func runSelftest(name string) error {
 		return err
 	}
 	// KEM
-	kem, err := prov.KEM(pqc.AlgMLKEM768)
-	if err != nil {
-		return err
+	if kem, err := prov.KEM(pqc.AlgMLKEM768); err == nil {
+		if err := testOneKEM(kem); err != nil {
+			return fmt.Errorf("%s: %w", pqc.AlgMLKEM768, err)
+		}
 	}
+	// Signatures — every algorithm this provider supports.
+	for _, alg := range signatureAlgs() {
+		sig, err := prov.Signature(alg)
+		if err != nil {
+			continue // provider doesn't support this alg; not a failure
+		}
+		if err := testOneSignature(sig); err != nil {
+			return fmt.Errorf("%s: %w", alg, err)
+		}
+	}
+	return nil
+}
+
+func testOneKEM(kem pqc.KEM) error {
 	pub, priv, err := kem.GenerateKey()
 	if err != nil {
-		return fmt.Errorf("kem keygen: %w", err)
+		return fmt.Errorf("keygen: %w", err)
 	}
 	ct, ss1, err := kem.Encapsulate(pub)
 	if err != nil {
-		return fmt.Errorf("kem encaps: %w", err)
+		return fmt.Errorf("encaps: %w", err)
 	}
 	ss2, err := kem.Decapsulate(priv, ct)
 	if err != nil {
-		return fmt.Errorf("kem decaps: %w", err)
+		return fmt.Errorf("decaps: %w", err)
 	}
 	if !bytes.Equal(ss1, ss2) {
-		return fmt.Errorf("kem shared secrets differ")
+		return fmt.Errorf("shared secrets differ")
 	}
-	// Signature
-	sig, err := prov.Signature(pqc.AlgMLDSA65)
-	if err != nil {
-		return err
-	}
+	return nil
+}
+
+func testOneSignature(sig pqc.Signature) error {
 	spub, spriv, err := sig.GenerateKey()
 	if err != nil {
-		return fmt.Errorf("sig keygen: %w", err)
+		return fmt.Errorf("keygen: %w", err)
 	}
 	msg := make([]byte, 1024)
 	if _, err := rand.Read(msg); err != nil {
 		return err
 	}
-	s, err := sig.Sign(spriv, msg, []byte("providerctl/selftest"))
+	ctx := []byte("providerctl/selftest")
+	s, err := sig.Sign(spriv, msg, ctx)
 	if err != nil {
 		return fmt.Errorf("sign: %w", err)
 	}
-	if err := sig.Verify(spub, msg, []byte("providerctl/selftest"), s); err != nil {
+	if err := sig.Verify(spub, msg, ctx, s); err != nil {
 		return fmt.Errorf("verify: %w", err)
 	}
-	// Negative: tampered message must fail.
 	msg[0] ^= 1
-	if err := sig.Verify(spub, msg, []byte("providerctl/selftest"), s); err == nil {
+	if err := sig.Verify(spub, msg, ctx, s); err == nil {
 		return fmt.Errorf("tampered message verified — must not")
 	}
 	return nil
@@ -117,7 +137,7 @@ func runSelftest(name string) error {
 
 func cmdBench(target string) {
 	targets := targetsOrAll(target)
-	fmt.Printf("%-10s %-14s %-12s  %s\n", "provider", "op", "iters", "ns/op")
+	fmt.Printf("%-10s %-14s %-8s %-8s  %s\n", "provider", "algorithm", "op", "iters", "ns/op")
 	for _, name := range targets {
 		if err := runBench(name); err != nil {
 			log.Fatalf("%s: %v", name, err)
@@ -130,72 +150,64 @@ func runBench(name string) error {
 	if err != nil {
 		return err
 	}
-	kem, err := prov.KEM(pqc.AlgMLKEM768)
-	if err != nil {
-		return err
+	const iters = 50
+	if kem, err := prov.KEM(pqc.AlgMLKEM768); err == nil {
+		benchKEM(name, pqc.AlgMLKEM768, kem, iters)
 	}
-	sig, err := prov.Signature(pqc.AlgMLDSA65)
-	if err != nil {
-		return err
+	for _, alg := range signatureAlgs() {
+		sig, err := prov.Signature(alg)
+		if err != nil {
+			continue
+		}
+		benchSig(name, alg, sig, iters)
 	}
-
-	const iters = 200
-	// KEM keygen
-	bench(name, "kem-keygen", iters, func() error {
-		_, _, e := kem.GenerateKey()
-		return e
-	})
-	pub, priv, err := kem.GenerateKey()
-	if err != nil {
-		return err
-	}
-	// KEM encaps
-	bench(name, "kem-encaps", iters, func() error {
-		_, _, e := kem.Encapsulate(pub)
-		return e
-	})
-	ct, _, err := kem.Encapsulate(pub)
-	if err != nil {
-		return err
-	}
-	bench(name, "kem-decaps", iters, func() error {
-		_, e := kem.Decapsulate(priv, ct)
-		return e
-	})
-
-	// Signature
-	bench(name, "sig-keygen", iters, func() error {
-		_, _, e := sig.GenerateKey()
-		return e
-	})
-	spub, spriv, err := sig.GenerateKey()
-	if err != nil {
-		return err
-	}
-	msg := make([]byte, 1024)
-	bench(name, "sig-sign", iters, func() error {
-		_, e := sig.Sign(spriv, msg, []byte("bench"))
-		return e
-	})
-	s, err := sig.Sign(spriv, msg, []byte("bench"))
-	if err != nil {
-		return err
-	}
-	bench(name, "sig-verify", iters, func() error {
-		return sig.Verify(spub, msg, []byte("bench"), s)
-	})
 	return nil
 }
 
-func bench(name, op string, iters int, fn func() error) {
+func benchKEM(prov, alg string, kem pqc.KEM, iters int) {
+	bench(prov, alg, "keygen", iters, func() error {
+		_, _, e := kem.GenerateKey()
+		return e
+	})
+	pub, priv, _ := kem.GenerateKey()
+	bench(prov, alg, "encaps", iters, func() error {
+		_, _, e := kem.Encapsulate(pub)
+		return e
+	})
+	ct, _, _ := kem.Encapsulate(pub)
+	bench(prov, alg, "decaps", iters, func() error {
+		_, e := kem.Decapsulate(priv, ct)
+		return e
+	})
+}
+
+func benchSig(prov, alg string, sig pqc.Signature, iters int) {
+	bench(prov, alg, "keygen", iters, func() error {
+		_, _, e := sig.GenerateKey()
+		return e
+	})
+	spub, spriv, _ := sig.GenerateKey()
+	msg := make([]byte, 1024)
+	bench(prov, alg, "sign", iters, func() error {
+		_, e := sig.Sign(spriv, msg, []byte("bench"))
+		return e
+	})
+	s, _ := sig.Sign(spriv, msg, []byte("bench"))
+	bench(prov, alg, "verify", iters, func() error {
+		return sig.Verify(spub, msg, []byte("bench"), s)
+	})
+}
+
+func bench(prov, alg, op string, iters int, fn func() error) {
 	start := time.Now()
 	for i := 0; i < iters; i++ {
 		if err := fn(); err != nil {
-			log.Fatalf("%s %s: %v", name, op, err)
+			log.Fatalf("%s %s %s: %v", prov, alg, op, err)
 		}
 	}
 	elapsed := time.Since(start)
-	fmt.Printf("%-10s %-14s %-12d  %d\n", name, op, iters, elapsed.Nanoseconds()/int64(iters))
+	fmt.Printf("%-10s %-14s %-8s %-8d  %d\n", prov, alg, op, iters,
+		elapsed.Nanoseconds()/int64(iters))
 }
 
 func targetsOrAll(target string) []string {

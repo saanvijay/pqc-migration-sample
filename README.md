@@ -1,35 +1,43 @@
 # pqc-migration-sample
 
-A small, runnable demonstration of the three capabilities described in
-[DESIGN.md](DESIGN.md):
+A small, runnable demonstration of **migrating an enterprise service from
+classical (RSA/ECC) cryptography to NIST-standardized post-quantum
+algorithms**. Details in [DESIGN.md](DESIGN.md). The sample ships:
 
-1. **Hybrid TLS 1.3** using the `X25519MLKEM768` key-exchange group.
-2. **Document signing** using ML-DSA-65 with a detached CBOR envelope.
-3. **A crypto-provider abstraction** so KEM and signature backends can be
-   swapped without touching call sites.
+1. **Hybrid TLS 1.3** using `X25519MLKEM768` — with an `--cert-type`
+   switch so you can also see what changes (and what doesn't) when the
+   server certificate itself moves from RSA to ECDSA.
+2. **Document signing** that produces **multi-signature envelopes**, so a
+   document can be RSA-only (phase 0), dual-signed (phase 1 cutover), or
+   ML-DSA-only (phase 2); a verifier picks the policy (`any` / `all` /
+   `pqc-required`) that matches the phase.
+3. **A crypto-provider abstraction** that treats classical algorithms
+   (RSA-PSS-3072, Ed25519) and PQC ones (ML-KEM-768, ML-DSA-65) through
+   the same two interfaces, so call sites switch algorithm by name.
 
-Requires **Go 1.24 or newer** (uses `crypto/mlkem` and the `X25519MLKEM768`
-TLS group from the standard library). Pure Go — no CGo, no system libraries.
+Pure Go — no CGo, no system libraries. `go.mod` declares Go 1.25 (CIRCL's
+requirement); Go's auto-toolchain picks it up for anyone with 1.24 installed.
 
 ## Quickstart
 
 ```sh
 make build
-make test            # unit + conformance tests
+make test            # unit + conformance + migration tests
 make tls-demo        # hybrid-TLS handshake end-to-end
 make sign-demo       # ML-DSA-65 sign/verify round-trip
+make migrate-demo    # walk phases 0 → 1 → 2 with the verifier policies
 make bench           # per-primitive microbenchmarks
 ```
 
 ## Binaries
 
-| Binary            | Purpose                                                       |
-|-------------------|---------------------------------------------------------------|
-| `pqc-tls-server`  | TLS 1.3 server advertising `X25519MLKEM768`.                  |
-| `pqc-tls-client`  | TLS 1.3 client offering `X25519MLKEM768`.                     |
-| `pqc-sign`        | Produce a detached ML-DSA-65 signature envelope for a file.   |
-| `pqc-verify`      | Verify a signature against a key-id → public-key keyring.     |
-| `providerctl`     | `list`, `selftest`, `bench` across registered providers.      |
+| Binary            | Purpose                                                            |
+|-------------------|--------------------------------------------------------------------|
+| `pqc-tls-server`  | TLS 1.3 server; `--cert-type ecdsa-p256\|rsa-3072`, `--hybrid-only`. |
+| `pqc-tls-client`  | TLS 1.3 client offering `X25519MLKEM768`, `--hybrid-only`.         |
+| `pqc-sign`        | Sign a file with `--alg`; `--append` adds a signature to an envelope. |
+| `pqc-verify`      | Verify an envelope under `--policy any\|all\|pqc-required`.        |
+| `providerctl`     | `list`, `selftest`, `bench` across every provider × algorithm.     |
 
 Every binary that uses the abstraction honors `PQC_PROVIDER=stdlib|circl`
 (defaulting to `stdlib`).
@@ -60,18 +68,26 @@ proves `X25519MLKEM768` was used.
 `TestNoDowngrade` confirms a hybrid-only client against a classical-only
 server fails cleanly rather than downgrading silently.
 
-## Signing — envelope format
+## Signing — the migration story in one terminal
 
-See [DESIGN.md §6](DESIGN.md). The envelope is a CBOR map:
-
-```
-{v: 1, alg: "ML-DSA-65", kid: <sha256(pubkey) hex>, ts: <RFC3339>,
- sig: <3309-byte binary>, ctx: "pqc-migration-sample/v1"}
+```sh
+make migrate-demo
 ```
 
-`ctx` is bound into the signature using FIPS 204's context argument so a
-signature made for this project cannot be replayed into another one that
-also accepts ML-DSA-65.
+walks through, in order:
+
+| Phase | What happens                           | policy=any | policy=all | policy=pqc-required |
+|-------|----------------------------------------|------------|------------|---------------------|
+| 0     | Document is signed with RSA-PSS-3072   | OK         | OK         | **FAIL (expected)** |
+| 1     | ML-DSA-65 signature appended (cosign)  | OK         | OK (dual)  | OK                  |
+| 2     | Fresh envelope with only ML-DSA-65     | OK         | OK         | OK                  |
+
+The envelope is a CBOR v2 map with a `sigs` array; each entry carries
+`{alg, kid, sig, ctx}`. `ctx` is bound into the signature natively for
+ML-DSA-65 (FIPS 204 ctx argument), and via a FIPS-204-shaped prefix
+(`0x00 || len(ctx) || ctx || msg`) for the classical algorithms — so the
+same `ctx = "pqc-migration-sample/v1"` has the same semantics across
+every supported algorithm. See [DESIGN.md §6](DESIGN.md).
 
 ## Repository layout
 
@@ -95,7 +111,8 @@ also accepts ML-DSA-65.
 │   └── tlsconfig/               ← hybrid-TLS helpers + demo cert
 └── test/
     ├── conformance/             ← cross-backend KEM + signature tests
-    └── handshake/               ← end-to-end hybrid-TLS test
+    ├── handshake/               ← end-to-end hybrid-TLS test
+    └── migration/               ← phase 0 → 1 → 2 policy tests
 ```
 
 ## Security note

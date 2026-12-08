@@ -1,13 +1,22 @@
-// pqc-verify verifies a detached signature made by pqc-sign. It looks up
-// the signer's public key in a keyring directory indexed by key-id.
+// pqc-verify verifies a detached envelope made by pqc-sign under a chosen
+// migration policy.
+//
+// Policies express the three cutover phases:
+//
+//	any           — at least one signature must verify against a trusted key.
+//	                Phase 0 → 1 transition: accepts classical-only or dual.
+//	all           — every signature in the envelope must verify.
+//	                Strict dual-trust mode during the cutover window.
+//	pqc-required  — at least one PQC signature must verify.
+//	                Phase 2 onward: a document whose only valid signature
+//	                is RSA is rejected, even if that RSA key is trusted.
 //
 // Exit codes:
 //
-//	0  — signature valid
-//	1  — signature invalid or document tampered
-//	2  — usage error
-//	3  — envelope malformed / unsupported alg
-//	4  — unknown key-id (signer not in keyring)
+//	0 — policy satisfied
+//	1 — policy not satisfied (invalid / tampered / wrong keys)
+//	2 — usage error
+//	3 — envelope malformed
 package main
 
 import (
@@ -26,11 +35,12 @@ import (
 func main() {
 	var (
 		sigPath   = flag.String("sig", "", "signature envelope path (required)")
-		keyring   = flag.String("pubkeys", "", "directory of public keys, one per file named <kid> (required)")
-		providerN = flag.String("provider", envDefault("PQC_PROVIDER", "stdlib"), "crypto provider (stdlib|circl)")
+		keyring   = flag.String("pubkeys", "", "directory of trusted public keys, one per file named <kid>")
+		providerN = flag.String("provider", envDefault("PQC_PROVIDER", "stdlib"), "crypto provider")
+		policy    = flag.String("policy", "any", "verification policy (any|all|pqc-required)")
 	)
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: pqc-verify --sig FILE.sig --pubkeys DIR FILE\n\n")
+		fmt.Fprintf(os.Stderr, "usage: pqc-verify --sig FILE.sig --pubkeys DIR [--policy any|all|pqc-required] FILE\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -50,22 +60,6 @@ func main() {
 		log.Printf("%v", err)
 		os.Exit(3)
 	}
-	if env.Alg != pqc.AlgMLDSA65 {
-		log.Printf("unsupported algorithm %q", env.Alg)
-		os.Exit(3)
-	}
-
-	pubPath := filepath.Join(*keyring, env.Kid)
-	pub, err := os.ReadFile(pubPath)
-	if err != nil {
-		log.Printf("unknown kid %s: %v", env.Kid, err)
-		os.Exit(4)
-	}
-	if envelope.KeyID(pub) != env.Kid {
-		// Defensive: keyring file content must match its filename.
-		log.Printf("keyring file %s does not hash to its filename", pubPath)
-		os.Exit(4)
-	}
 
 	msg, err := readAll(docPath)
 	if err != nil {
@@ -77,16 +71,88 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	sig, err := prov.Signature(env.Alg)
-	if err != nil {
-		log.Fatal(err)
+
+	type result struct {
+		rec envelope.SigRecord
+		ok  bool
+		why string
 	}
-	if err := sig.Verify(pub, msg, []byte(env.Ctx), env.Sig); err != nil {
-		log.Printf("%v", err)
-		os.Exit(1)
+	results := make([]result, 0, len(env.Sigs))
+	for _, rec := range env.Sigs {
+		r := result{rec: rec}
+		pubPath := filepath.Join(*keyring, rec.Kid)
+		pub, err := os.ReadFile(pubPath)
+		if err != nil {
+			r.why = fmt.Sprintf("kid %s not in keyring", rec.Kid)
+			results = append(results, r)
+			continue
+		}
+		sig, err := prov.Signature(rec.Alg)
+		if err != nil {
+			r.why = fmt.Sprintf("provider has no %s: %v", rec.Alg, err)
+			results = append(results, r)
+			continue
+		}
+		if err := sig.Verify(pub, msg, []byte(rec.Ctx), rec.Sig); err != nil {
+			r.why = fmt.Sprintf("verify: %v", err)
+			results = append(results, r)
+			continue
+		}
+		r.ok = true
+		results = append(results, r)
 	}
-	fmt.Printf("OK  provider=%s alg=%s kid=%s signed_at=%s ctx=%q\n",
-		prov.Name(), env.Alg, env.Kid, env.Ts, env.Ctx)
+
+	// Print one line per signature so the reviewer can see what the
+	// policy was applied to.
+	for _, r := range results {
+		status := "FAIL"
+		if r.ok {
+			status = "OK  "
+		}
+		detail := r.why
+		if r.ok {
+			detail = fmt.Sprintf("kid=%s alg=%s ctx=%q", r.rec.Kid, r.rec.Alg, r.rec.Ctx)
+		} else {
+			detail = fmt.Sprintf("kid=%s alg=%s — %s", r.rec.Kid, r.rec.Alg, detail)
+		}
+		fmt.Printf("  %s  %s\n", status, detail)
+	}
+
+	okCount, pqcOK := 0, 0
+	for _, r := range results {
+		if !r.ok {
+			continue
+		}
+		okCount++
+		if pqc.IsPQC(r.rec.Alg) {
+			pqcOK++
+		}
+	}
+	total := len(results)
+
+	var decision string
+	ok := false
+	switch *policy {
+	case "any":
+		ok = okCount > 0
+		decision = fmt.Sprintf("policy=any  need>=1 ok  got %d/%d", okCount, total)
+	case "all":
+		ok = okCount == total && total > 0
+		decision = fmt.Sprintf("policy=all  need all ok  got %d/%d", okCount, total)
+	case "pqc-required":
+		ok = pqcOK > 0
+		decision = fmt.Sprintf("policy=pqc-required  need>=1 PQC ok  got %d PQC ok", pqcOK)
+	default:
+		log.Printf("unknown policy %q", *policy)
+		os.Exit(2)
+	}
+
+	if ok {
+		fmt.Printf("OK   %s\n", decision)
+		return
+	}
+	fmt.Printf("FAIL %s\n", decision)
+	os.Exit(1)
 }
 
 func readAll(path string) ([]byte, error) {

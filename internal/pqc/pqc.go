@@ -16,11 +16,26 @@ import (
 	"sync"
 )
 
-// Algorithm names used across the project.
+// Algorithm names used across the project. Classical algorithms sit
+// behind the same interface as the PQC ones — that is the point of a
+// migration sample, not an incidental convenience.
 const (
-	AlgMLKEM768 = "ML-KEM-768"
-	AlgMLDSA65  = "ML-DSA-65"
+	AlgMLKEM768   = "ML-KEM-768"
+	AlgMLDSA65    = "ML-DSA-65"
+	AlgRSAPSS3072 = "RSA-PSS-3072"
+	AlgEd25519    = "Ed25519"
 )
+
+// IsPQC reports whether an algorithm name is post-quantum. Used by the
+// pqc-required verification policy.
+func IsPQC(alg string) bool {
+	switch alg {
+	case AlgMLKEM768, AlgMLDSA65:
+		return true
+	default:
+		return false
+	}
+}
 
 // KEM is a NIST-style key-encapsulation mechanism.
 type KEM interface {

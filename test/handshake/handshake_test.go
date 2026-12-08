@@ -17,7 +17,7 @@ import (
 )
 
 func TestHybridTLSHandshake(t *testing.T) {
-	cert, err := tlsconfig.GenerateDemoCert([]string{"localhost"})
+	cert, err := tlsconfig.GenerateDemoCert([]string{"localhost"}, tlsconfig.CertECDSAP256)
 	if err != nil {
 		t.Fatalf("cert: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestHybridTLSHandshake(t *testing.T) {
 // TestNoDowngrade: a server that supports only classical X25519 must
 // reject a hybrid-only client (there is no shared group).
 func TestNoDowngrade(t *testing.T) {
-	cert, err := tlsconfig.GenerateDemoCert([]string{"localhost"})
+	cert, err := tlsconfig.GenerateDemoCert([]string{"localhost"}, tlsconfig.CertECDSAP256)
 	if err != nil {
 		t.Fatalf("cert: %v", err)
 	}
