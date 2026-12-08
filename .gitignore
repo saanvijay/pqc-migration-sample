@@ -1,5 +1,4 @@
 /bin/
-/tls-demo-output/
-/sign-demo-output/
-*.sig
+/keys/
+/tmp/
 coverage.out

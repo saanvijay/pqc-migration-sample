@@ -1,123 +1,119 @@
 # pqc-migration-sample
 
-A small, runnable demonstration of **migrating an enterprise service from
-classical (RSA/ECC) cryptography to NIST-standardized post-quantum
-algorithms**. Details in [DESIGN.md](DESIGN.md). The sample ships:
+A classical webapp, a Kubernetes deployment, and a post-quantum migration
+of the running service — all in one repo. The webapp is deliberately
+small (a few REST endpoints behind TLS) so the migration, not the
+application, is what is being demonstrated.
 
-1. **Hybrid TLS 1.3** using `X25519MLKEM768` — with an `--cert-type`
-   switch so you can also see what changes (and what doesn't) when the
-   server certificate itself moves from RSA to ECDSA.
-2. **Document signing** that produces **multi-signature envelopes**, so a
-   document can be RSA-only (phase 0), dual-signed (phase 1 cutover), or
-   ML-DSA-only (phase 2); a verifier picks the policy (`any` / `all` /
-   `pqc-required`) that matches the phase.
-3. **A crypto-provider abstraction** that treats classical algorithms
-   (RSA-PSS-3072, Ed25519) and PQC ones (ML-KEM-768, ML-DSA-65) through
-   the same two interfaces, so call sites switch algorithm by name.
+## The two deployments
 
-Pure Go — no CGo, no system libraries. `go.mod` declares Go 1.25 (CIRCL's
-requirement); Go's auto-toolchain picks it up for anyone with 1.24 installed.
+**Classical** (the "before" state most services are in today):
 
-## Quickstart
+- TLS 1.3 with `X25519` only, RSA-3072 self-signed server cert
+- Signatures with RSA-PSS-3072
+- Deployed as `webapp-classical` in the `pqc-migration` namespace
 
-```sh
-make build
-make test            # unit + conformance + migration tests
-make tls-demo        # hybrid-TLS handshake end-to-end
-make sign-demo       # ML-DSA-65 sign/verify round-trip
-make migrate-demo    # walk phases 0 → 1 → 2 with the verifier policies
-make bench           # per-primitive microbenchmarks
-```
+**PQC-migrated** (the "after" state):
 
-## Binaries
+- TLS 1.3 with hybrid `X25519MLKEM768`
+- Signatures with ML-DSA-65 (FIPS 204)
+- Same binary, same image, same manifests — only the `MODE` env var changes
+- Deployed as `webapp-pqc` alongside `webapp-classical`
 
-| Binary            | Purpose                                                            |
-|-------------------|--------------------------------------------------------------------|
-| `pqc-tls-server`  | TLS 1.3 server; `--cert-type ecdsa-p256\|rsa-3072`, `--hybrid-only`. |
-| `pqc-tls-client`  | TLS 1.3 client offering `X25519MLKEM768`, `--hybrid-only`.         |
-| `pqc-sign`        | Sign a file with `--alg`; `--append` adds a signature to an envelope. |
-| `pqc-verify`      | Verify an envelope under `--policy any\|all\|pqc-required`.        |
-| `providerctl`     | `list`, `selftest`, `bench` across every provider × algorithm.     |
+A third deployment, `webapp-hybrid`, runs the cutover state (hybrid TLS
+with classical fallback, dual-signing RSA + ML-DSA) so all three phases
+of [MIGRATION.md](MIGRATION.md) are live and curl-able at the same time.
 
-Every binary that uses the abstraction honors `PQC_PROVIDER=stdlib|circl`
-(defaulting to `stdlib`).
-
-## Providers shipped
-
-- **`stdlib`** — `crypto/mlkem` (ML-KEM-768) + `cloudflare/circl` (ML-DSA-65).
-  Go 1.24 has no stdlib ML-DSA yet, so the signature side falls back to CIRCL.
-- **`circl`** — `cloudflare/circl` for both ML-KEM-768 and ML-DSA-65.
-
-A liboqs backend is called out in [DESIGN.md §7](DESIGN.md) and is
-deferred — see [internal/providers/liboqs/README.md](internal/providers/liboqs/README.md).
-
-## Hybrid TLS — how the demo proves the hybrid group was used
-
-Go 1.24's `tls.ConnectionState` does **not** expose the negotiated
-`CurveID` in exported form (`testingOnlyCurveID` is unexported). The demo
-works around this by running the end-to-end check with `--hybrid-only` on
-both sides: neither peer offers any other group, so a successful handshake
-proves `X25519MLKEM768` was used.
+## Quickstart (minikube)
 
 ```sh
-./bin/pqc-tls-server --hybrid-only &
-./bin/pqc-tls-client --hybrid-only
+make deploy            # start minikube, build image, apply manifests
+make demo              # walk the three migration phases end-to-end
+make teardown          # kubectl delete namespace pqc-migration
 ```
 
-`TestHybridTLSHandshake` in `test/handshake/` runs that same check in CI.
-`TestNoDowngrade` confirms a hybrid-only client against a classical-only
-server fails cleanly rather than downgrading silently.
+See [DEPLOYMENT.md](DEPLOYMENT.md) for detail: what each manifest does,
+what the demo script checks, and how to roll from one phase to the next
+with `kubectl set env`.
 
-## Signing — the migration story in one terminal
+## Documents
 
-```sh
-make migrate-demo
-```
+- **[README.md](README.md)** — this file: what is deployed, how to run it.
+- **[DEPLOYMENT.md](DEPLOYMENT.md)** — the Kubernetes deployment: manifests,
+  services, scripts, how to roll between migration phases.
+- **[DESIGN.md](DESIGN.md)** — the crypto design the webapp is built on:
+  hybrid TLS, ML-DSA signing, provider abstraction.
+- **[MIGRATION.md](MIGRATION.md)** — the migration playbook for a running
+  service that already uses TLS, digital signatures and hashing, to PQC
+  without downtime.
 
-walks through, in order:
-
-| Phase | What happens                           | policy=any | policy=all | policy=pqc-required |
-|-------|----------------------------------------|------------|------------|---------------------|
-| 0     | Document is signed with RSA-PSS-3072   | OK         | OK         | **FAIL (expected)** |
-| 1     | ML-DSA-65 signature appended (cosign)  | OK         | OK (dual)  | OK                  |
-| 2     | Fresh envelope with only ML-DSA-65     | OK         | OK         | OK                  |
-
-The envelope is a CBOR v2 map with a `sigs` array; each entry carries
-`{alg, kid, sig, ctx}`. `ctx` is bound into the signature natively for
-ML-DSA-65 (FIPS 204 ctx argument), and via a FIPS-204-shaped prefix
-(`0x00 || len(ctx) || ctx || msg`) for the classical algorithms — so the
-same `ctx = "pqc-migration-sample/v1"` has the same semantics across
-every supported algorithm. See [DESIGN.md §6](DESIGN.md).
-
-## Repository layout
+## What is in the repo
 
 ```
 .
-├── DESIGN.md                    ← the design this code implements
-├── Makefile                     ← build + end-to-end demos
 ├── cmd/
-│   ├── pqc-tls-server/
-│   ├── pqc-tls-client/
-│   ├── pqc-sign/
-│   ├── pqc-verify/
-│   └── providerctl/
+│   ├── webapp/            the deployed binary; MODE env picks phase
+│   └── democli/           client used by demo.sh (local verify loop)
 ├── internal/
-│   ├── pqc/                     ← KEM, Signature, Provider, registry
-│   ├── providers/
-│   │   ├── stdlib/              ← crypto/mlkem + circl mldsa
-│   │   ├── circl/               ← circl mlkem + circl mldsa
-│   │   └── liboqs/              ← README only (see DESIGN.md §7)
-│   ├── envelope/                ← CBOR signature envelope
-│   └── tlsconfig/               ← hybrid-TLS helpers + demo cert
-└── test/
-    ├── conformance/             ← cross-backend KEM + signature tests
-    ├── handshake/               ← end-to-end hybrid-TLS test
-    └── migration/               ← phase 0 → 1 → 2 policy tests
+│   ├── pqc/               the two-interface provider abstraction
+│   ├── providers/         stdlib + circl backends, same shape
+│   ├── envelope/          CBOR v2 multi-signature envelope
+│   ├── tlsconfig/         TLS mode + self-signed cert helpers
+│   └── webapp/            the HTTP server, tested independently
+├── deploy/
+│   ├── 00-namespace.yaml
+│   ├── 10-webapp-classical.yaml   phase 0
+│   ├── 20-webapp-hybrid.yaml      phase 1
+│   ├── 30-webapp-pqc.yaml         phase 2
+│   ├── deploy.sh                  minikube up + build + apply
+│   └── demo.sh                    three-phase end-to-end check
+├── test/
+│   ├── conformance/     cross-backend KEM + signature matrix
+│   └── migration/       phase 0→1→2 policy unit tests
+├── Dockerfile             multi-stage, distroless, nonroot
+├── Makefile
+├── DESIGN.md
+├── MIGRATION.md
+└── DEPLOYMENT.md
 ```
 
-## Security note
+## What migration looks like in `kubectl`
 
-The TLS demo uses a self-signed ECDSA P-256 server certificate generated
-in memory at startup, and the client is configured with
-`InsecureSkipVerify: true`. Both are specific to the loopback demo; do
-not reuse these configs in production.
+The three deployments live in the same namespace so a reviewer can see
+the migration literally as rows in `kubectl get pods`:
+
+```
+NAME                               READY   STATUS    AGE
+webapp-classical-xxxxxxxxx-xxxxx   1/1     Running   2m
+webapp-hybrid-xxxxxxxxx-xxxxx      1/1     Running   2m
+webapp-pqc-xxxxxxxxx-xxxxx         1/1     Running   2m
+```
+
+To migrate an existing deployment in place, change its `MODE` env var:
+
+```sh
+kubectl -n pqc-migration set env deploy/webapp-classical MODE=hybrid
+# wait for rollout
+kubectl -n pqc-migration set env deploy/webapp-classical MODE=pqc-only
+```
+
+Each step is a standard Kubernetes rolling update. No downtime, no
+image rebuild — the whole migration is a config change.
+
+## Local-only mode
+
+If you don't want to touch Kubernetes you can still run the webapp
+directly on your host:
+
+```sh
+make build
+MODE=hybrid KEY_DIR=./keys ./bin/webapp &
+./bin/democli --url https://localhost:8443 --policy all
+```
+
+## Requirements
+
+- Go 1.24+ (go.mod declares 1.25 via CIRCL; Go's auto-toolchain handles it)
+- Docker 20+
+- minikube 1.30+
+- kubectl matching your cluster version

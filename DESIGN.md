@@ -124,41 +124,51 @@ solves (HNDL). The industry consensus has been shifting that way; we follow it.
              │                 │                  │
              ▼                 ▼                  ▼
        ┌──────────┐      ┌──────────┐      ┌──────────────┐
-       │ liboqs   │      │ openssl  │      │ kms / hsm    │
-       │ (sw)     │      │  3.5+    │      │ (stub)       │
+       │ stdlib   │      │ circl    │      │ kms / hsm    │
+       │          │      │          │      │ (extension)  │
        └──────────┘      └──────────┘      └──────────────┘
 ```
 
-Three binaries live on top of that stack:
+Two binaries live on top of that stack:
 
-- `pqc-tls-server` / `pqc-tls-client` — hybrid TLS 1.3 demo.
-- `pqc-sign` / `pqc-verify` — ML-DSA document signing.
-- `providerctl` — list available providers, run a self-test, benchmark.
+- `webapp` — the deployed service: TLS 1.3 server with `/healthz`,
+  `/info`, `/sign`, `/pubkeys/{kid}`. `MODE=classical|hybrid|pqc-only`
+  picks the migration phase.
+- `democli` — a client used by `deploy/demo.sh` that drives the demo
+  (connects, fetches `/info`, requests a signature, verifies locally).
 
 ### Language and dependencies
 
-Primary implementation: **Go 1.24 or newer**. Rationale:
+Primary implementation: **Go 1.24 or newer** (go.mod declares 1.25 via
+CIRCL; Go's auto-toolchain picks it up). Rationale:
 
 - `crypto/tls` in Go 1.24 negotiates `X25519MLKEM768` out of the box; we do not
   need a C-library shim just to get a handshake on the wire.
-- Single static binary is easy to drop into a sample.
+- A single static binary slots cleanly into a distroless container image.
 - The provider abstraction maps naturally to Go interfaces.
 
-For the second provider backend we use [`liboqs`](https://github.com/open-quantum-safe/liboqs)
-via its Go bindings (CGo). This keeps us honest: if the abstraction only works
-when both backends happen to be pure Go, it is not really an abstraction.
-
-The signing CLIs use `crypto/mlkem` and `crypto/mldsa` from Go's standard
-library where available (added in 1.24) and fall back to liboqs otherwise.
+Two backends ship: a `stdlib` backend using `crypto/mlkem` plus
+[`cloudflare/circl`](https://github.com/cloudflare/circl) for ML-DSA-65
+(no stdlib ML-DSA in 1.24/1.25), and a `circl` backend that uses CIRCL
+for both. Having two keeps the abstraction honest — the cross-backend
+conformance suite in `test/conformance` moves KEM public keys and
+ciphertexts between them, and FIPS 203 says both sides must agree.
 
 ## 5. Capability 1 — Hybrid TLS (X25519 + ML-KEM-768)
 
 ### What we build
 
-Two binaries: `pqc-tls-server` and `pqc-tls-client`. The server presents a
-classical ECDSA P-256 certificate (we are not solving PKI here) and accepts
-TLS 1.3 only. The client is configured to offer `X25519MLKEM768` *first* in its
-supported groups, with plain `X25519` as a fallback.
+The `webapp` binary (`internal/webapp`, `cmd/webapp`) serves TLS 1.3 over
+whichever groups its `MODE` selects:
+
+- `classical` → `X25519`, `P-256` only (the "before" state).
+- `hybrid`    → `X25519MLKEM768` preferred, `X25519` as fallback.
+- `pqc-only`  → `X25519MLKEM768` only; a client that cannot offer it
+  fails cleanly rather than downgrading.
+
+The server presents a classical self-signed RSA-3072 (or ECDSA-P256)
+cert generated in memory at startup. Server-certificate migration is a
+separate project — see [MIGRATION.md §7.3](MIGRATION.md).
 
 ### Wire-level behavior
 
@@ -173,38 +183,36 @@ schedule — no changes to the key schedule itself.
 
 ### Demonstration artifacts
 
-1. A `make tls-demo` target that starts the server, runs the client, and prints
-   the negotiated group.
-2. A captured handshake (`handshake.pcap` plus a `tshark` summary committed as
-   text) showing the `X25519MLKEM768` codepoint in the ClientHello and
-   ServerHello, and the oversized `key_share` extensions.
-3. An interop check against `openssl s_client -groups X25519MLKEM768` and
-   against a public endpoint known to support the group (e.g. Cloudflare's
-   `pq.cloudflareresearch.com`), gated behind an env var so offline runs still
-   pass.
+1. `make deploy && make demo` — three webapps in one Kubernetes
+   namespace, one per MODE, and a demo script that connects to each.
+2. `democli --hybrid-only` against each deployment: against the
+   classical webapp it fails cleanly (no shared group); against the
+   hybrid and pqc-only webapps it succeeds — a positive assertion that
+   `X25519MLKEM768` was negotiated, since Go 1.24/1.25 does not expose
+   the negotiated group through `tls.ConnectionState` (§12.3).
 
 ### Failure modes we exercise
 
 - Client offers only `X25519MLKEM768`, server supports only classical groups →
-  must fail cleanly with `HelloRetryRequest` logic exercised, no silent
-  downgrade.
-- MTU / amplification: the oversized ClientHello spans multiple TCP segments.
-  The server must not assume one-read-one-record. A unit test forces a
-  fragmented read.
-- Malformed PQC key_share (wrong length, zero bytes) must surface as a TLS
-  alert, not a panic.
+  must fail cleanly, no silent downgrade. (`demo.sh` phase 0 covers this.)
+- Server presents a non-RSA cert while client requires RSA auth, or vice
+  versa — out of scope here; cert migration is its own project.
 
 ## 6. Capability 2 — Document signing across the migration
 
 ### What we build
 
-- `pqc-sign --alg {RSA-PSS-3072|Ed25519|ML-DSA-65} [--append] ... FILE`
-- `pqc-verify --policy {any|all|pqc-required} --pubkeys DIR ... FILE`
+The webapp's `POST /sign` endpoint takes the request body as the document
+and returns a CBOR envelope carrying one or two signatures, depending on
+the mode:
 
-`pqc-sign` writes a new envelope with one signature, or (with `--append`)
-adds a signature to an existing envelope at `--out`. The latter is how
-phase-1 cosigning works: the classical signer runs first, then the PQC
-signer re-opens the envelope and appends.
+- `classical` → RSA-PSS-3072 only.
+- `hybrid`    → RSA-PSS-3072 **and** ML-DSA-65 (dual-signed in one envelope).
+- `pqc-only`  → ML-DSA-65 only.
+
+A caller fetches the matching public keys from `GET /pubkeys/{kid}` and
+verifies locally under whatever policy matches the phase it is in
+(see below). `democli` is the reference implementation of that flow.
 
 ### Envelope format (v2, multi-signature)
 
@@ -252,15 +260,15 @@ are production concerns called out in §10, not what this sample shows.
 
 ### Demonstration artifacts
 
-- `make sign-demo` round-trips a sample document with ML-DSA-65 and
-  cross-verifies through both providers.
-- `make migrate-demo` walks the three phases above with actual commands,
-  producing each envelope and running each policy. Phase 0 under
-  `pqc-required` **fails** (and the demo asserts that failure); phase 1
-  under `all` passes with both signatures validating; phase 2 passes
-  under `pqc-required` with ML-DSA alone.
-- `test/migration/migration_test.go` runs the same three phases as a unit
-  test, plus two negative cases (tampered document, untrusted key).
+- `deploy/demo.sh` walks the three phases against the live Kubernetes
+  deployment: phase 0 under `pqc-required` **fails** (and the demo
+  asserts that failure); phase 1 under `all` passes with both
+  signatures validating; phase 2 passes under `pqc-required` with
+  ML-DSA alone.
+- `test/migration/migration_test.go` runs the same three phases as a
+  unit test, plus two negative cases (tampered document, untrusted key).
+- `internal/webapp/server_test.go` exercises each mode through the HTTP
+  surface and includes a "keys persist across restarts" test.
 
 ## 7. Capability 3 — Crypto-provider abstraction
 
@@ -312,11 +320,12 @@ A global registry maps provider names to constructors:
 ```go
 pqc.Register("stdlib", newStdlibProvider)   // crypto/mlkem + classical + CIRCL mldsa
 pqc.Register("circl",  newCirclProvider)    // CIRCL for both PQC algs
-pqc.Register("kms",    newKMSProvider)      // stub that returns NotImplemented
+// kms/hsm would register here too: pqc.Register("kms", newKMSProvider)
 ```
 
-Selection is by environment variable (`PQC_PROVIDER=liboqs`) with `stdlib` as
-the default. The TLS and signing binaries never import a concrete backend.
+Selection is by environment variable (`PROVIDER=stdlib|circl`, default
+`stdlib`). The webapp and democli never import a concrete backend —
+they take whatever the registry gives them.
 
 ### Conformance test
 
@@ -353,43 +362,47 @@ passes.
 
 ```
 pqc-migration-sample/
-├── DESIGN.md                    ← this file
-├── README.md                    ← how to build and run the three demos
-├── Makefile                     ← tls-demo, sign-demo, conformance, bench
-├── go.mod
+├── DESIGN.md                    ← this file: crypto design
+├── MIGRATION.md                 ← migration playbook for a running service
+├── DEPLOYMENT.md                ← Kubernetes deployment detail
+├── README.md                    ← orientation and quickstart
+├── Dockerfile                   ← multi-stage, distroless, nonroot
+├── Makefile
+├── go.mod / go.sum
 ├── cmd/
-│   ├── pqc-tls-server/
-│   ├── pqc-tls-client/
-│   ├── pqc-sign/
-│   ├── pqc-verify/
-│   └── providerctl/
+│   ├── webapp/                  ← the deployed binary (MODE env picks phase)
+│   └── democli/                 ← client used by deploy/demo.sh
 ├── internal/
-│   ├── pqc/                     ← interfaces + registry
+│   ├── pqc/                     ← KEM + Signature interfaces + registry
 │   ├── providers/
-│   │   ├── stdlib/              ← Go crypto/mlkem, crypto/mldsa
-│   │   └── liboqs/              ← CGo bindings
-│   ├── envelope/                ← CBOR signature envelope
-│   └── tlsconfig/               ← hybrid-TLS config helpers
-├── test/
-│   ├── conformance/             ← cross-backend + ACVP vectors
-│   ├── vectors/                 ← NIST ACVP JSON (vendored)
-│   └── handshake/               ← captured pcap + text summary
-└── .github/workflows/ci.yml
+│   │   ├── stdlib/              ← crypto/mlkem + classical + circl mldsa
+│   │   └── circl/               ← circl for both PQC algs
+│   ├── envelope/                ← CBOR v2 multi-signature envelope
+│   ├── tlsconfig/               ← TLS mode + self-signed cert helpers
+│   └── webapp/                  ← HTTP server, tested independently
+├── deploy/
+│   ├── 00-namespace.yaml
+│   ├── 10-webapp-classical.yaml
+│   ├── 20-webapp-hybrid.yaml
+│   ├── 30-webapp-pqc.yaml
+│   ├── deploy.sh                ← minikube up → build → load → apply
+│   └── demo.sh                  ← three-phase end-to-end check
+└── test/
+    ├── conformance/             ← cross-backend KEM + signature matrix
+    └── migration/               ← phase 0→1→2 policy unit tests
 ```
 
-## 9. Testing and CI
+## 9. Testing
 
-- **Unit tests** for the envelope parser, provider registry, and TLS config
-  builder.
-- **Conformance tests** as described in §7, run with each registered provider.
-- **End-to-end tests** that start the TLS server on a loopback port and run the
-  client against it; one test asserts `ConnectionState.CurveID` equals the
-  hybrid group's IANA codepoint.
-- **Interop smoke test** (opt-in, env-gated) against a public PQC-enabled
-  endpoint and against `openssl s_client`.
-- CI matrix: `{linux/amd64, linux/arm64, macOS/arm64}` × `{go 1.24, go
-  1.25}`. liboqs is built in a separate job that pulls a pinned commit; the
-  rest of the suite does not depend on it.
+- **Unit tests** for the envelope parser, provider registry, TLS config
+  helpers, and every webapp handler (per mode).
+- **Conformance tests** as described in §7, run against every
+  registered provider.
+- **Migration tests** that build each phase's envelope through the public
+  API and check `any` / `all` / `pqc-required` decide as expected,
+  including negative cases (tampered doc, untrusted key).
+- **End-to-end** via `deploy/demo.sh` against the live cluster — not a
+  `go test`, but the deploy script exits non-zero if any phase misbehaves.
 
 ## 10. Migration and rollout considerations (for the enterprise reader)
 
@@ -431,30 +444,20 @@ but what a real migration must:
 
 ## 12. Implementation notes (deltas from the design)
 
-Three things shifted during implementation, worth calling out so a reader can
-reconcile the running code with this document:
+Two things worth calling out so a reader can reconcile the running code
+with this document:
 
-1. **Second backend is `circl`, not `liboqs`.** liboqs requires CGo and a
-   system install, which would have forced every reader to install a C library
-   before `go build` worked. We ship `cloudflare/circl` as the second backend
-   instead — still a genuinely independent ML-KEM-768 implementation (so the
-   cross-backend KEM test is real), still uses CIRCL for ML-DSA-65 in both
-   backends (so cross-backend signature tests are trivial by construction).
-   See `internal/providers/liboqs/README.md` for what adding a real liboqs
-   backend would look like; the abstraction is ready for it.
-
-2. **Go toolchain bumped to 1.25.** CIRCL v1.6.5 declares `go 1.25.0`, so
+1. **Go toolchain bumped to 1.25.** CIRCL v1.6.5 declares `go 1.25.0`, so
    `go mod tidy` promoted the module from 1.24 to 1.25. Go's auto-toolchain
    handles this transparently for anyone with 1.24 installed. All features we
    rely on (`crypto/mlkem`, `tls.X25519MLKEM768`) still come from 1.24.
 
-3. **`tls.ConnectionState` does not expose the negotiated `CurveID`** in
-   Go 1.24/1.25 — the field is `testingOnlyCurveID`, unexported. The demo and
-   the e2e test work around this with `--hybrid-only` on both peers: if the
-   handshake succeeds when nothing else is on offer, the hybrid group was
-   necessarily used. This is honest and deterministic; it also means we cannot
-   log the negotiated group in the general-purpose server, which the code
-   notes inline.
+2. **`tls.ConnectionState` does not expose the negotiated `CurveID`** in
+   Go 1.24/1.25 — the field is `testingOnlyCurveID`, unexported. The webapp
+   and `democli` work around this with `--hybrid-only` on the client: if
+   the handshake succeeds when nothing else is on offer, the hybrid group
+   was necessarily used. The webapp therefore cannot log the negotiated
+   group on a per-connection basis; it logs the mode and cipher instead.
 
 ## 13. References
 

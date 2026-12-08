@@ -1,0 +1,57 @@
+# Phase 1: the cutover deployment.
+# Hybrid TLS (X25519MLKEM768 preferred, X25519 fallback) and dual signing
+# (RSA-PSS-3072 + ML-DSA-65). This is the state the application lives in
+# for the 1–3 year cutover window described in MIGRATION.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webapp-hybrid
+  namespace: pqc-migration
+  labels: {app: webapp, phase: hybrid}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: webapp, phase: hybrid}
+  template:
+    metadata:
+      labels: {app: webapp, phase: hybrid}
+    spec:
+      containers:
+        - name: webapp
+          image: pqc-migration-sample:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: MODE,        value: "hybrid"}
+            - {name: CERT_TYPE,   value: "rsa-3072"}
+            - {name: LISTEN,      value: ":8443"}
+            - {name: KEY_DIR,     value: "/keys"}
+            - {name: SERVER_NAME, value: "webapp-hybrid.pqc-migration.svc"}
+            - {name: PROVIDER,    value: "stdlib"}
+          ports:
+            - {containerPort: 8443, name: https}
+          volumeMounts:
+            - {name: keys, mountPath: /keys}
+          readinessProbe:
+            tcpSocket: {port: 8443}
+            initialDelaySeconds: 2
+          resources:
+            requests: {cpu: "50m", memory: "64Mi"}
+            limits:   {cpu: "500m", memory: "256Mi"}
+      volumes:
+        - name: keys
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webapp-hybrid
+  namespace: pqc-migration
+  labels: {app: webapp, phase: hybrid}
+spec:
+  type: NodePort
+  selector: {app: webapp, phase: hybrid}
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+      nodePort: 30444

@@ -1,0 +1,57 @@
+# Phase 2: the "after" deployment.
+# Hybrid-only TLS (no classical fallback) and ML-DSA-65 signing only.
+# Server cert stays classical — cert migration is a separate project
+# (MIGRATION.md §7.3).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webapp-pqc
+  namespace: pqc-migration
+  labels: {app: webapp, phase: pqc-only}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: webapp, phase: pqc-only}
+  template:
+    metadata:
+      labels: {app: webapp, phase: pqc-only}
+    spec:
+      containers:
+        - name: webapp
+          image: pqc-migration-sample:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: MODE,        value: "pqc-only"}
+            - {name: CERT_TYPE,   value: "rsa-3072"}
+            - {name: LISTEN,      value: ":8443"}
+            - {name: KEY_DIR,     value: "/keys"}
+            - {name: SERVER_NAME, value: "webapp-pqc.pqc-migration.svc"}
+            - {name: PROVIDER,    value: "stdlib"}
+          ports:
+            - {containerPort: 8443, name: https}
+          volumeMounts:
+            - {name: keys, mountPath: /keys}
+          readinessProbe:
+            tcpSocket: {port: 8443}
+            initialDelaySeconds: 2
+          resources:
+            requests: {cpu: "50m", memory: "64Mi"}
+            limits:   {cpu: "500m", memory: "256Mi"}
+      volumes:
+        - name: keys
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webapp-pqc
+  namespace: pqc-migration
+  labels: {app: webapp, phase: pqc-only}
+spec:
+  type: NodePort
+  selector: {app: webapp, phase: pqc-only}
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+      nodePort: 30445
