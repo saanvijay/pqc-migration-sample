@@ -1,14 +1,12 @@
-# Phase 0: the "before" deployment.
-# Classical TLS (X25519 only), RSA-PSS-3072 signing, RSA-3072 server cert.
-# This is the application as it exists today, pre-migration.
+# The "before" deployment.
+# TLS 1.3 with classical key exchange (X25519, P-256) and an RSA-3072
+# self-signed server cert. The application serves GET /info and POST /setinfo.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: webapp-classical
   namespace: pqc-migration
-  labels:
-    app: webapp
-    phase: classical
+  labels: {app: webapp, phase: classical}
 spec:
   replicas: 1
   selector:
@@ -25,25 +23,15 @@ spec:
             - {name: MODE,        value: "classical"}
             - {name: CERT_TYPE,   value: "rsa-3072"}
             - {name: LISTEN,      value: ":8443"}
-            - {name: KEY_DIR,     value: "/keys"}
             - {name: SERVER_NAME, value: "webapp-classical.pqc-migration.svc"}
-            - {name: PROVIDER,    value: "stdlib"}
           ports:
             - {containerPort: 8443, name: https}
-          volumeMounts:
-            - {name: keys, mountPath: /keys}
           readinessProbe:
-            # TLS probes aren't portable across k8s versions, so use TCP
-            # which just confirms the listener is up. /healthz is still
-            # available for curl'ers who want a Layer-7 check.
             tcpSocket: {port: 8443}
             initialDelaySeconds: 2
           resources:
             requests: {cpu: "50m", memory: "64Mi"}
             limits:   {cpu: "500m", memory: "256Mi"}
-      volumes:
-        - name: keys
-          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

@@ -1,469 +1,314 @@
-# Design: RSA-to-PQC Migration Sample
+# Design: classical → PQC migration of an HTTPS REST service
 
-**Status:** Draft · **Owner:** saanvijay · **Last updated:** 2026-12-07
+**Status:** Draft · **Owner:** saanvijay · **Last updated:** 2026-12-08
 
 ## 1. Summary
 
-A small, end-to-end sample showing how an enterprise service migrates **from**
-classical RSA/ECC cryptography **to** NIST-standardized post-quantum algorithms,
-keeping classical algorithms in place through the cutover for interoperability
-and defense in depth. The three capabilities map directly to the three things a
-real migration has to move:
+A single webapp binary serves a two-endpoint REST API over TLS 1.3. The
+same binary runs in two modes, one deployment per mode:
 
-1. **Hybrid TLS 1.3** using the `X25519MLKEM768` key-exchange group — migration
-   of the *confidentiality* path. The sample also lets the server present an
-   **RSA-3072** or **ECDSA-P256** cert so a reviewer can see that *server
-   authentication* is still classical even when the KEM is hybrid.
-2. **Document signing** that produces multi-signature envelopes, so one document
-   can be signed with RSA-PSS-3072 (phase 0), co-signed with ML-DSA-65 (phase 1
-   dual), or signed with ML-DSA-65 alone (phase 2) — and a verifier chooses the
-   policy (`any` / `all` / `pqc-required`) that matches the phase it is in.
-3. **A crypto-provider abstraction** that treats classical algorithms
-   (RSA-PSS-3072, Ed25519) and post-quantum ones (ML-KEM-768, ML-DSA-65) as
-   interchangeable through the same interface, so a call site changes
-   algorithm without changing shape.
+- **classical** — the pre-migration state: classical TLS 1.3 key exchange
+  (`X25519`, `P-256`), RSA-3072 self-signed server cert.
+- **pqc**       — the post-migration state: hybrid PQC key exchange
+  (`X25519MLKEM768`, no classical fallback), *the same* RSA-3072
+  self-signed server cert.
 
-The motivating scenarios are financial applications subject to long-dated
-confidentiality requirements and confidential-computing workloads where the
-threat model already assumes adversarial network and partial host access. Both
-make "harvest now, decrypt later" (HNDL) a concrete, near-term risk.
+The **API behaviour is byte-identical** in both modes. The migration
+changes one thing on the wire — the TLS key-exchange group — and
+nothing above it.
 
-### Migration phases this sample walks
+## 2. Scope and non-goals
 
-| Phase | Document signing            | Verifier policy       | TLS KEM             | TLS cert    |
-|-------|-----------------------------|-----------------------|---------------------|-------------|
-| 0     | RSA-PSS-3072 only           | `any`                 | X25519 only         | RSA-3072    |
-| 1     | RSA-PSS-3072 **+** ML-DSA-65 | `all` (strict dual)   | hybrid, X25519 fb   | RSA or ECDSA |
-| 2     | ML-DSA-65 only              | `pqc-required`        | hybrid only         | ECDSA-P256  |
+### Scope
 
-Phase 0 is the "before" state everyone is in today. Phase 2 is the end state.
-Phase 1 is where every running production system spends 1–3 years during the
-transition — and is the hardest to get right, which is why the sample makes
-that phase a first-class, testable thing.
-
-## 2. Goals and non-goals
-
-### Goals
-
-- Demonstrate, with runnable code, each of the three capabilities above.
-- Use only **NIST-standardized** PQC algorithms:
-  [ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) (FIPS 203) and
-  [ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) (FIPS 204).
-- Make the hybrid TLS handshake interoperable with mainstream browsers and
-  servers that already ship `X25519MLKEM768` (Chrome, Firefox, OpenSSL ≥ 3.5,
-  Go ≥ 1.24, BoringSSL).
-- Keep the provider abstraction narrow enough that a reader can hold it in their
-  head: two interfaces (KEM, Signature) and a registry.
-- Produce artifacts that are **inspectable by a reviewer**: a captured TLS
-  handshake, a signed document plus a separate verification transcript, and a
-  provider-swap test that proves the two backends agree.
+- Show that migrating the TLS 1.3 KEM to `X25519MLKEM768` (FIPS 203) is
+  (a) sufficient to defend against harvest-now-decrypt-later, and
+  (b) transparent to every caller of the REST API.
+- Make the migration a standard Kubernetes rolling update: `kubectl set
+  env deploy/webapp MODE=pqc`, no image rebuild, no downtime.
+- Honestly document the second cryptographic axis — the server
+  certificate's signature algorithm — and why this sample does not move it.
 
 ### Non-goals
 
-- A production cryptographic library. We wrap vetted implementations; we do not
-  implement ML-KEM or ML-DSA ourselves.
-- X.509 / CA tooling for ML-DSA certificates. Hybrid certificates are out of
-  scope; the TLS demo uses a classical ECDSA server cert and PQC only in key
-  exchange. Document signatures use raw ML-DSA public keys with a key-id, not
-  certificates.
-- Performance tuning. We report measured numbers but do not optimize.
-- Stateful signature schemes (XMSS, LMS) and SLH-DSA. They are reasonable
-  choices for firmware signing but are outside the three capabilities.
+- A PQC-signed (ML-DSA) server certificate. Go's stdlib `crypto/tls`
+  does not negotiate ML-DSA signature algorithms in handshakes as of
+  Go 1.25, and no public CA issues ML-DSA certs today. Cert migration
+  is a distinct project; §3.2 below explains why that is fine.
+- Mutual TLS, PKI, revocation, HSM/KMS integration. Out of scope.
+- Application-layer signing or hashing. [MIGRATION.md](MIGRATION.md)
+  covers those axes for a general service; this sample is strictly TLS.
 
-## 3. Background and threat model
+## 3. Threat model and why the KEM is what moves
 
-### The migration driver
+### 3.1 HNDL — the thing you actually migrate against
 
-A classical TLS session or RSA signature produced today can be recorded and
-broken later once a cryptographically relevant quantum computer exists. For
-sessions carrying data that stays sensitive for 10–30 years (financial
-positions, loan books, KYC records, remote-attestation reports from
-confidential VMs), the practical deadline is *now*, not "when the quantum
-computer ships".
+A passive attacker captures a TLS 1.3 handshake today. The ClientHello
+and ServerHello carry the ephemeral key-exchange public values; the
+rest of the connection is encrypted under a key derived from those. If,
+years from now, a cryptographically-relevant quantum computer breaks
+the classical key exchange (ECDH-X25519 or ECDH-P-256), the attacker
+recovers the session key *retroactively* and decrypts the captured
+ciphertext.
 
-NIST finalized the first PQC standards in August 2024:
+For a financial, healthcare, government, or confidential-computing
+workload, "ciphertext made today is readable in 2035" is the risk that
+drives the migration decision. Hybrid PQC KEM
+(`X25519MLKEM768`, IANA codepoint `0x11EC`) is the defence: the session
+key is secure as long as *either* X25519 or ML-KEM-768 holds, so even
+a full break of X25519 leaves the session confidential.
 
-| Purpose           | Standard | Spec                      | Classical analog |
-|-------------------|----------|---------------------------|------------------|
-| Key encapsulation | ML-KEM   | FIPS 203 (from Kyber)     | ECDH / RSA-OAEP  |
-| Signatures        | ML-DSA   | FIPS 204 (from Dilithium) | ECDSA / RSA-PSS  |
-| Signatures (hash) | SLH-DSA  | FIPS 205 (from SPHINCS+)  | —                |
+### 3.2 What the server certificate actually does
 
-We pick **parameter sets at NIST Level 3** throughout (ML-KEM-768 and
-ML-DSA-65). Level 3 is the common enterprise default: comparable to AES-192 in
-classical strength, and matches the parameter sets that browsers and servers
-have already settled on for hybrid TLS.
+In TLS 1.3 the server cert is used for:
 
-### Why hybrid, not pure PQC
+1. Proving to the client that the server possesses a particular private
+   key, via a signature in the CertificateVerify message.
+2. Establishing trust via the issuing CA's own signature on the cert.
 
-- ML-KEM is new enough that it has not accumulated decades of cryptanalysis.
-  Chaining it with X25519 means the session stays confidential as long as
-  *either* primitive holds.
-- Hybrid is what the deployed ecosystem speaks today. Pure-PQC key exchange is
-  not interoperable with anything in the field.
-- The cost is a handful of extra kilobytes in the ClientHello and one extra
-  scalar-mult-plus-KEM per handshake.
+Neither of these touches the key-exchange output. A quantum attacker
+who breaks RSA tomorrow can forge *new* signatures and impersonate the
+server in *new* handshakes — but cannot decrypt a handshake recorded
+today. Cert migration is therefore about **future impersonation**, not
+HNDL.
 
-For signatures we go **pure ML-DSA**, not hybrid. Hybrid signatures double
-every verification cost and solve a weaker problem (forgery) than hybrid KEM
-solves (HNDL). The industry consensus has been shifting that way; we follow it.
+That reshapes the priorities:
+
+| Axis                     | Attack it enables when broken | Urgency today |
+|--------------------------|-------------------------------|----------------|
+| TLS KEM                  | Retroactive decryption (HNDL) | Act now        |
+| Server cert signature    | Future impersonation           | When the ecosystem is ready |
+
+This sample migrates the first axis because that is both the urgent one
+and the one Go's stdlib already supports.
+
+### 3.3 What a cert migration would need
+
+- A CA that issues ML-DSA (FIPS 204) certs. None of the public TLS
+  CAs do as of late 2026. Internal CAs can.
+- A TLS stack that negotiates ML-DSA signature algorithms in the
+  handshake. Go 1.24/1.25 does not. OpenSSL 3.5 does (partially), and
+  BoringSSL has experimental support.
+- Updated clients that trust the new issuing CA.
+
+When all three line up, the migration is: generate ML-DSA key material,
+have the CA issue a new cert on it, rotate. This sample's TLS config
+helper (`internal/tlsconfig/tlsconfig.go`) already selects the cert
+type via `CertType`; adding `CertType("ml-dsa-65")` would be a one-
+package change when stdlib Go lets us.
 
 ## 4. Architecture
 
 ```
-          ┌──────────────────────────────────────────────┐
-          │                   caller                      │
-          │   (TLS server, signing CLI, verifier CLI)    │
-          └───────────────────┬──────────────────────────┘
-                              │ provider.KEM, provider.Signature
-                              ▼
-          ┌──────────────────────────────────────────────┐
-          │              crypto-provider                  │
-          │   registry: name → backend implementation     │
-          └──┬─────────────────┬──────────────────┬──────┘
-             │                 │                  │
-             ▼                 ▼                  ▼
-       ┌──────────┐      ┌──────────┐      ┌──────────────┐
-       │ stdlib   │      │ circl    │      │ kms / hsm    │
-       │          │      │          │      │ (extension)  │
-       └──────────┘      └──────────┘      └──────────────┘
+            ┌────────────────────────────────────────────┐
+            │     caller (curl, democli, any HTTPS      │
+            │     client)                                │
+            └──────────────────┬────────────────────────┘
+                               │ HTTPS (TLS 1.3)
+                               ▼
+            ┌────────────────────────────────────────────┐
+            │     webapp binary                          │
+            │   ┌──────────────────────────────────┐    │
+            │   │  cmd/webapp (env → Config)       │    │
+            │   └──────────────┬───────────────────┘    │
+            │                  │                         │
+            │   ┌──────────────▼───────────────────┐    │
+            │   │  internal/webapp.Server          │    │
+            │   │   GET  /info    GET  /healthz    │    │
+            │   │   POST /setinfo                   │    │
+            │   └──────────────┬───────────────────┘    │
+            │                  │ TLSConfig()            │
+            │   ┌──────────────▼───────────────────┐    │
+            │   │  internal/tlsconfig              │    │
+            │   │   groups per Mode, self-signed    │    │
+            │   │   cert per CertType               │    │
+            │   └───────────────────────────────────┘    │
+            └────────────────────────────────────────────┘
+                               │
+                               │   Kubernetes Deployment, replicas=1,
+                               │   image pqc-migration-sample:dev,
+                               │   env MODE={classical|pqc}
+                               ▼
 ```
 
-Two binaries live on top of that stack:
+Two deployments live in the `pqc-migration` namespace with the same
+image and manifests, differing only in `MODE`.
 
-- `webapp` — the deployed service: TLS 1.3 server with `/healthz`,
-  `/info`, `/sign`, `/pubkeys/{kid}`. `MODE=classical|hybrid|pqc-only`
-  picks the migration phase.
-- `democli` — a client used by `deploy/demo.sh` that drives the demo
-  (connects, fetches `/info`, requests a signature, verifies locally).
+## 5. The TLS mode knob
 
-### Language and dependencies
+Modes are selected at startup from the `MODE` env var. The relevant code:
 
-Primary implementation: **Go 1.24 or newer** (go.mod declares 1.25 via
-CIRCL; Go's auto-toolchain picks it up). Rationale:
-
-- `crypto/tls` in Go 1.24 negotiates `X25519MLKEM768` out of the box; we do not
-  need a C-library shim just to get a handshake on the wire.
-- A single static binary slots cleanly into a distroless container image.
-- The provider abstraction maps naturally to Go interfaces.
-
-Two backends ship: a `stdlib` backend using `crypto/mlkem` plus
-[`cloudflare/circl`](https://github.com/cloudflare/circl) for ML-DSA-65
-(no stdlib ML-DSA in 1.24/1.25), and a `circl` backend that uses CIRCL
-for both. Having two keeps the abstraction honest — the cross-backend
-conformance suite in `test/conformance` moves KEM public keys and
-ciphertexts between them, and FIPS 203 says both sides must agree.
-
-## 5. Capability 1 — Hybrid TLS (X25519 + ML-KEM-768)
-
-### What we build
-
-The `webapp` binary (`internal/webapp`, `cmd/webapp`) serves TLS 1.3 over
-whichever groups its `MODE` selects:
-
-- `classical` → `X25519`, `P-256` only (the "before" state).
-- `hybrid`    → `X25519MLKEM768` preferred, `X25519` as fallback.
-- `pqc-only`  → `X25519MLKEM768` only; a client that cannot offer it
-  fails cleanly rather than downgrading.
-
-The server presents a classical self-signed RSA-3072 (or ECDSA-P256)
-cert generated in memory at startup. Server-certificate migration is a
-separate project — see [MIGRATION.md §7.3](MIGRATION.md).
-
-### Wire-level behavior
-
-The key-exchange group `X25519MLKEM768` is IANA codepoint **0x11EC**
-(see [draft-kwiatkowski-tls-ecdhe-mlkem](https://datatracker.ietf.org/doc/draft-kwiatkowski-tls-ecdhe-mlkem/)).
-The client's `key_share` entry for this group contains the concatenation
-`X25519_public_key || ML-KEM-768_public_key` (32 + 1184 = 1216 bytes). The
-server replies with `X25519_public_key || ML-KEM-768_ciphertext`
-(32 + 1088 = 1120 bytes). Both sides derive the TLS handshake secret from
-`X25519_shared || ML-KEM_shared_secret`, fed into the normal TLS 1.3 HKDF
-schedule — no changes to the key schedule itself.
-
-### Demonstration artifacts
-
-1. `make deploy && make demo` — three webapps in one Kubernetes
-   namespace, one per MODE, and a demo script that connects to each.
-2. `democli --hybrid-only` against each deployment: against the
-   classical webapp it fails cleanly (no shared group); against the
-   hybrid and pqc-only webapps it succeeds — a positive assertion that
-   `X25519MLKEM768` was negotiated, since Go 1.24/1.25 does not expose
-   the negotiated group through `tls.ConnectionState` (§12.3).
-
-### Failure modes we exercise
-
-- Client offers only `X25519MLKEM768`, server supports only classical groups →
-  must fail cleanly, no silent downgrade. (`demo.sh` phase 0 covers this.)
-- Server presents a non-RSA cert while client requires RSA auth, or vice
-  versa — out of scope here; cert migration is its own project.
-
-## 6. Capability 2 — Document signing across the migration
-
-### What we build
-
-The webapp's `POST /sign` endpoint takes the request body as the document
-and returns a CBOR envelope carrying one or two signatures, depending on
-the mode:
-
-- `classical` → RSA-PSS-3072 only.
-- `hybrid`    → RSA-PSS-3072 **and** ML-DSA-65 (dual-signed in one envelope).
-- `pqc-only`  → ML-DSA-65 only.
-
-A caller fetches the matching public keys from `GET /pubkeys/{kid}` and
-verifies locally under whatever policy matches the phase it is in
-(see below). `democli` is the reference implementation of that flow.
-
-### Envelope format (v2, multi-signature)
-
+```go
+// internal/tlsconfig/tlsconfig.go
+func groupsForMode(m Mode) []tls.CurveID {
+    switch m {
+    case ModePQC:
+        return []tls.CurveID{tls.X25519MLKEM768}  // hybrid-only
+    default:
+        return []tls.CurveID{tls.X25519, tls.CurveP256}
+    }
+}
 ```
+
+**classical** offers `X25519` and `P-256`. Any TLS 1.3 client that can
+reach a Chrome tab from 2018 can connect.
+
+**pqc** offers *only* `X25519MLKEM768`. A client that cannot advertise
+the hybrid group fails cleanly with a TLS alert — no silent downgrade.
+In Go 1.24/1.25 clients, `X25519MLKEM768` is on by default and is
+advertised ahead of `X25519`, so a default Go client connects without
+any configuration. OpenSSL ≥ 3.5, Chrome ≥ 124, Firefox ≥ 132, and
+BoringSSL all do the same.
+
+### Why hybrid-only in PQC mode (and not hybrid-with-fallback)?
+
+This sample demonstrates the *end state* of the TLS migration, not the
+cutover window. A real rollout keeps `X25519` as a fallback until
+observability shows the hybrid group being negotiated on >99% of
+connections, then removes the fallback. See
+[MIGRATION.md §7.4](MIGRATION.md) for that gate.
+
+The hybrid-only end state is also what makes the demo honest: Go
+1.24/1.25 does not expose the negotiated `CurveID` on
+`tls.ConnectionState` (the field is `testingOnlyCurveID`, unexported),
+so the only way to *assert* hybrid KEM negotiation from the application
+is to have nothing else on offer. `demo.sh` does exactly that.
+
+## 6. The API
+
+Two handlers, both under TLS 1.3.
+
+### `GET /info`
+
+Returns the country facts plus the current TLS and cert configuration
+the deployment is serving with:
+
+```json
 {
-  v:    2,                          ; envelope version
-  ts:   "<RFC 3339 UTC timestamp>",
-  sigs: [
-    {
-      alg: "ML-DSA-65" | "RSA-PSS-3072" | "Ed25519",
-      kid: "<sha256(public-key-bytes) hex>",
-      sig: <binary signature>,
-      ctx: "pqc-migration-sample/v1",
-    },
-    ... (more records; one per co-signer)
-  ],
+  "country": "India",
+  "capital": "New Delhi",
+  "largest_city": "Mumbai",
+  "population": 1430000000,
+  "tls_mode": "pqc",
+  "tls_groups": ["X25519MLKEM768"],
+  "cert_type": "rsa-3072"
 }
 ```
 
-`ctx` is a domain-separation context. For ML-DSA-65 it is passed natively
-(FIPS 204 ctx argument). For RSA-PSS and Ed25519 the stdlib provider
-binds ctx via a FIPS-204-shaped prefix (`0x00 || len(ctx) || ctx || msg`),
-so every algorithm agrees on what "ctx = pqc-migration-sample/v1" means.
+The `tls_mode`, `tls_groups`, and `cert_type` fields let a caller or
+dashboard observe what the deployment is actually doing without
+inspecting the handshake or reading pod env vars. They are the primary
+affordance the migration project needs during a rollout.
 
-### Verification policies
+### `POST /setinfo`
 
-The policy flag mirrors the migration phase the deployment is in:
+Mutates the in-memory population counter by a bounded delta:
 
-- `any` — at least one signature must validate against a trusted key.
-  Phase 0 → 1 rollout: deployments that have not finished rolling out the
-  PQC cosigner yet still accept classical-only documents.
-- `all` — every signature in the envelope must validate, and every `kid`
-  must be in the keyring. Strict dual-trust mode for high-value documents
-  during the cutover.
-- `pqc-required` — at least one PQC signature must validate. Phase 2
-  onward: a document whose only valid signature is RSA is rejected,
-  even if that RSA key is trusted. This is the lever that turns off
-  classical acceptance without needing a flag day.
+```json
+POST /setinfo
+Content-Type: application/json
 
-### Key management
-
-Trust is expressed as a directory of public-key files, filename = `kid`.
-A verifier trusts every file in it. No revocation list, no PKI — those
-are production concerns called out in §10, not what this sample shows.
-
-### Demonstration artifacts
-
-- `deploy/demo.sh` walks the three phases against the live Kubernetes
-  deployment: phase 0 under `pqc-required` **fails** (and the demo
-  asserts that failure); phase 1 under `all` passes with both
-  signatures validating; phase 2 passes under `pqc-required` with
-  ML-DSA alone.
-- `test/migration/migration_test.go` runs the same three phases as a
-  unit test, plus two negative cases (tampered document, untrusted key).
-- `internal/webapp/server_test.go` exercises each mode through the HTTP
-  surface and includes a "keys persist across restarts" test.
-
-## 7. Capability 3 — Crypto-provider abstraction
-
-### Interfaces
-
-Two interfaces, deliberately small. The same ones serve classical and
-post-quantum algorithms — that is what makes the abstraction a *migration*
-lever and not just a PQC wrapper. In Go:
-
-```go
-package pqc
-
-type KEM interface {
-    Name() string                                  // "ML-KEM-768"
-    GenerateKey() (pub, priv []byte, err error)
-    Encapsulate(pub []byte) (ct, ss []byte, err error)
-    Decapsulate(priv, ct []byte) (ss []byte, err error)
-}
-
-type Signature interface {
-    Name() string                                  // "ML-DSA-65"
-    GenerateKey() (pub, priv []byte, err error)
-    Sign(priv, msg, ctx []byte) (sig []byte, err error)
-    Verify(pub, msg, ctx, sig []byte) error
-}
-
-type Provider interface {
-    KEM(name string) (KEM, error)
-    Signature(name string) (Signature, error)
-}
+{"delta": 15}
 ```
 
-Algorithm names are first-class strings, covering both halves of the
-migration:
+Validation: `10 ≤ delta ≤ 20` (constants `webapp.MinDelta` and
+`webapp.MaxDelta`). Updates use `atomic.Int64`, so concurrent setinfo
+calls are well-defined without a mutex. Negative values and values
+outside the range return HTTP 400. Unknown JSON fields are rejected,
+so a client that adds a new field in a future revision gets a hard
+error and cannot drift silently.
 
-```go
-const (
-    AlgMLKEM768   = "ML-KEM-768"
-    AlgMLDSA65    = "ML-DSA-65"
-    AlgRSAPSS3072 = "RSA-PSS-3072"
-    AlgEd25519    = "Ed25519"
-)
+### Why this specific shape?
 
-func IsPQC(alg string) bool // used by the pqc-required verifier policy
-```
+Two endpoints are enough to exercise:
 
-A global registry maps provider names to constructors:
+- A read path where the response advertises the server's crypto state
+  (migration-observability).
+- A write path with input validation (demonstrates that a real request
+  is processed, not just a probe).
 
-```go
-pqc.Register("stdlib", newStdlibProvider)   // crypto/mlkem + classical + CIRCL mldsa
-pqc.Register("circl",  newCirclProvider)    // CIRCL for both PQC algs
-// kms/hsm would register here too: pqc.Register("kms", newKMSProvider)
-```
+A richer app would add more endpoints; it would not add new migration
+axes. The TLS mode knob is orthogonal to the handler count.
 
-Selection is by environment variable (`PROVIDER=stdlib|circl`, default
-`stdlib`). The webapp and democli never import a concrete backend —
-they take whatever the registry gives them.
+## 7. Deployment model
 
-### Conformance test
+Two Deployments, each `replicas: 1`, each pointing at the same image
+with `imagePullPolicy: IfNotPresent` (image is `minikube image load`-ed,
+not pulled from a registry). Each has a NodePort Service:
 
-The hardest part of any crypto abstraction is proving the backends actually
-behave the same way. We ship a conformance suite:
+| Deployment         | NodePort |
+|--------------------|----------|
+| webapp-classical   | 30443    |
+| webapp-pqc         | 30445    |
 
-- **Cross-backend KEM:** generate a keypair with backend A, encapsulate with
-  backend B, decapsulate with backend A, assert shared secrets match. Run both
-  directions and both backends.
-- **Cross-backend signature:** sign with A, verify with B; sign with B, verify
-  with A. Include the empty message, a 1-byte message, a 1 MiB message, and a
-  random `ctx` string.
-- **Known-answer tests:** parse the NIST ACVP vectors for ML-KEM-768 and
-  ML-DSA-65 and run each backend against them.
+On Linux (or macOS with a non-docker minikube driver) the NodePort is
+directly reachable; on macOS with the docker driver the demo wraps the
+services with `kubectl port-forward`. See
+[DEPLOYMENT.md §3](DEPLOYMENT.md).
 
-The conformance suite runs in CI for every provider that the build
-environment supports. A new backend is not considered mergeable until it
-passes.
-
-### What the abstraction does *not* do
-
-- It does not try to unify key serialization across backends. Public and private
-  keys are opaque `[]byte` whose format is the provider's business. The TLS and
-  signing code only ever round-trips keys through the same provider that
-  generated them.
-- It does not expose algorithm agility beyond the two names above. Adding
-  ML-KEM-1024 or ML-DSA-87 is a matter of registering new names, not of adding
-  a new abstraction layer.
-- It does not try to look like PKCS#11. A real HSM backend will need extra
-  calls (session management, PIN entry); that is the provider's problem, not
-  the interface's.
+An in-place migration is a `kubectl set env deploy/webapp-classical
+MODE=pqc` followed by the standard rolling update. See
+[DEPLOYMENT.md §5](DEPLOYMENT.md).
 
 ## 8. Repository layout
 
 ```
 pqc-migration-sample/
-├── DESIGN.md                    ← this file: crypto design
-├── MIGRATION.md                 ← migration playbook for a running service
-├── DEPLOYMENT.md                ← Kubernetes deployment detail
-├── README.md                    ← orientation and quickstart
-├── Dockerfile                   ← multi-stage, distroless, nonroot
+├── DESIGN.md                   ← this file: TLS crypto design
+├── MIGRATION.md                ← broader migration playbook
+├── DEPLOYMENT.md               ← Kubernetes deployment detail
+├── README.md                   ← orientation and quickstart
+├── Dockerfile                  ← multi-stage, distroless, nonroot
 ├── Makefile
-├── go.mod / go.sum
+├── go.mod                      ← zero third-party deps
 ├── cmd/
-│   ├── webapp/                  ← the deployed binary (MODE env picks phase)
-│   └── democli/                 ← client used by deploy/demo.sh
+│   ├── webapp/                 ← the deployed binary
+│   └── democli/                ← REST client used by demo.sh
 ├── internal/
-│   ├── pqc/                     ← KEM + Signature interfaces + registry
-│   ├── providers/
-│   │   ├── stdlib/              ← crypto/mlkem + classical + circl mldsa
-│   │   └── circl/               ← circl for both PQC algs
-│   ├── envelope/                ← CBOR v2 multi-signature envelope
-│   ├── tlsconfig/               ← TLS mode + self-signed cert helpers
-│   └── webapp/                  ← HTTP server, tested independently
-├── deploy/
-│   ├── 00-namespace.yaml
-│   ├── 10-webapp-classical.yaml
-│   ├── 20-webapp-hybrid.yaml
-│   ├── 30-webapp-pqc.yaml
-│   ├── deploy.sh                ← minikube up → build → load → apply
-│   └── demo.sh                  ← three-phase end-to-end check
-└── test/
-    ├── conformance/             ← cross-backend KEM + signature matrix
-    └── migration/               ← phase 0→1→2 policy unit tests
+│   ├── tlsconfig/              ← TLS mode + self-signed cert helpers
+│   └── webapp/                 ← HTTP server, tested independently
+└── deploy/
+    ├── 00-namespace.yaml
+    ├── 10-webapp-classical.yaml
+    ├── 30-webapp-pqc.yaml
+    ├── deploy.sh
+    └── demo.sh
 ```
 
 ## 9. Testing
 
-- **Unit tests** for the envelope parser, provider registry, TLS config
-  helpers, and every webapp handler (per mode).
-- **Conformance tests** as described in §7, run against every
-  registered provider.
-- **Migration tests** that build each phase's envelope through the public
-  API and check `any` / `all` / `pqc-required` decide as expected,
-  including negative cases (tampered doc, untrusted key).
-- **End-to-end** via `deploy/demo.sh` against the live cluster — not a
-  `go test`, but the deploy script exits non-zero if any phase misbehaves.
+- **Unit tests** in `internal/webapp` cover both modes through the HTTP
+  surface, both endpoints, bounds-checking on `delta`, and rejection
+  of unknown JSON fields.
+- **End-to-end** via `deploy/demo.sh` against the live cluster. The
+  script exits non-zero if any of the following fail:
+  - `democli --url $CLASSICAL --delta 15` succeeds.
+  - `democli --url $CLASSICAL --hybrid-only` fails (no shared KEM).
+  - `democli --url $PQC --hybrid-only --delta 15` succeeds.
+  - `/info` on the PQC deployment reports `tls_mode: pqc` and
+    `tls_groups: [X25519MLKEM768]`.
 
-## 10. Migration and rollout considerations (for the enterprise reader)
+## 10. Implementation notes (deltas from the spec)
 
-Reviewers of this sample will often be weighing it against their own
-production migration. This section captures what the sample *does not* solve
-but what a real migration must:
+- **Go toolchain:** `go.mod` declares `go 1.25`. Go's auto-toolchain
+  handles this transparently for anyone with 1.24 installed. We rely
+  on `tls.X25519MLKEM768` (added in 1.24) and `crypto/mlkem` (added
+  in 1.24).
+- **Zero third-party Go deps.** The scope reduction to "just the TLS
+  axis" made the provider abstraction and CBOR envelope vestigial;
+  they were removed with the signing code. Pure stdlib keeps the
+  Dockerfile small and the dependency story simple.
+- **Negotiated group is not observable from Go.**
+  `tls.ConnectionState` exposes version and cipher but not the chosen
+  curve/KEM (`testingOnlyCurveID` is unexported). The webapp's `/info`
+  reports what the server *offered* based on its MODE; the client-side
+  assertion that hybrid was actually used is made by the
+  `--hybrid-only` demo check.
 
-1. **Inventory first.** You cannot migrate what you cannot enumerate. Catalog
-   every TLS endpoint, every signature producer and verifier, every long-lived
-   key, every embedded CA bundle.
-2. **Hybrid everything that is externally observable, for now.** Pure PQC
-   deployments are a one-way door; hybrid preserves the option to disable
-   either half if a flaw is found.
-3. **Key management.** ML-DSA private keys are ~4 KiB, ML-KEM private keys are
-   ~2.4 KiB. Most HSM vendors are still adding native support. Plan for
-   wrapped-key storage in the interim and for larger KMS payloads.
-4. **Compliance.** FIPS 140-3 modules that include ML-KEM/ML-DSA are only now
-   appearing (late 2025 onward). If your regulator requires FIPS-validated
-   crypto, the provider abstraction in §7 is the lever: swap the software
-   backend for a validated module without rewriting call sites.
-5. **Observability.** Log the negotiated TLS group and the signature algorithm
-   on every connection and verification. You need this to prove the migration
-   is actually taking effect before you can turn classical algorithms off.
-6. **Revocation and timestamping** for PQC signatures. Out of scope for this
-   sample; essential in production.
-
-## 11. Open questions
-
-- Should the provider abstraction grow a **hybrid signature** type for the
-  (small) set of use cases where hybrid signing is justified (long-lived
-  firmware, code-signing roots)? Current answer: no, keep it out until a real
-  caller needs it.
-- Is CBOR the right envelope format, or should we use COSE (RFC 9052) so the
-  sample aligns with existing signing ecosystems? Leaning COSE if it does not
-  balloon the sample's dependency footprint.
-- Do we add an **attestation** demo (signing a confidential-VM attestation
-  report with ML-DSA) as a fourth capability, or keep the sample tight at
-  three? Current answer: defer.
-
-## 12. Implementation notes (deltas from the design)
-
-Two things worth calling out so a reader can reconcile the running code
-with this document:
-
-1. **Go toolchain bumped to 1.25.** CIRCL v1.6.5 declares `go 1.25.0`, so
-   `go mod tidy` promoted the module from 1.24 to 1.25. Go's auto-toolchain
-   handles this transparently for anyone with 1.24 installed. All features we
-   rely on (`crypto/mlkem`, `tls.X25519MLKEM768`) still come from 1.24.
-
-2. **`tls.ConnectionState` does not expose the negotiated `CurveID`** in
-   Go 1.24/1.25 — the field is `testingOnlyCurveID`, unexported. The webapp
-   and `democli` work around this with `--hybrid-only` on the client: if
-   the handshake succeeds when nothing else is on offer, the hybrid group
-   was necessarily used. The webapp therefore cannot log the negotiated
-   group on a per-connection basis; it logs the mode and cipher instead.
-
-## 13. References
+## 11. References
 
 - NIST FIPS 203 (ML-KEM): <https://csrc.nist.gov/pubs/fips/203/final>
-- NIST FIPS 204 (ML-DSA): <https://csrc.nist.gov/pubs/fips/204/final>
 - `draft-kwiatkowski-tls-ecdhe-mlkem` — IANA codepoint for `X25519MLKEM768`
-- Go 1.24 release notes — `crypto/mlkem`, `crypto/mldsa`, TLS group support
-- Open Quantum Safe — <https://openquantumsafe.org/>
-- Cloudflare, *The state of the post-quantum Internet* (ongoing series)
+- Go 1.24 release notes — `crypto/mlkem`, `tls.X25519MLKEM768`
+- Chrome PQC status: <https://blog.chromium.org/2024/05/advancing-our-amazing-bet-on-asymmetric.html>
+- Cloudflare: <https://blog.cloudflare.com/post-quantum-for-all/>

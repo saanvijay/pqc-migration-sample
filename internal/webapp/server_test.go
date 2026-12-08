@@ -3,25 +3,23 @@ package webapp_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
-	"github.com/saanvijay/pqc-migration-sample/internal/envelope"
-	"github.com/saanvijay/pqc-migration-sample/internal/pqc"
 	"github.com/saanvijay/pqc-migration-sample/internal/tlsconfig"
 	"github.com/saanvijay/pqc-migration-sample/internal/webapp"
-
-	_ "github.com/saanvijay/pqc-migration-sample/internal/providers"
 )
 
-func newServer(t *testing.T, mode webapp.Mode) *webapp.Server {
+func newServer(t *testing.T, mode tlsconfig.Mode) *webapp.Server {
 	t.Helper()
+	// Use ECDSA cert in tests — RSA-3072 keygen dwarfs everything else.
 	srv, err := webapp.New(webapp.Config{
 		Mode:     mode,
-		CertType: tlsconfig.CertECDSAP256, // cheaper than RSA-3072 in tests
-		KeyDir:   t.TempDir(),
+		CertType: tlsconfig.CertECDSAP256,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -30,7 +28,7 @@ func newServer(t *testing.T, mode webapp.Mode) *webapp.Server {
 }
 
 func TestHealthz(t *testing.T) {
-	ts := httptest.NewServer(newServer(t, webapp.ModeClassical).Handler())
+	ts := httptest.NewServer(newServer(t, tlsconfig.ModeClassical).Handler())
 	defer ts.Close()
 	resp, err := http.Get(ts.URL + "/healthz")
 	if err != nil {
@@ -41,15 +39,13 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
-func TestInfoReportsModeAndKeys(t *testing.T) {
+func TestInfoReflectsMode(t *testing.T) {
 	for _, tc := range []struct {
-		mode     webapp.Mode
-		wantSigs int
-		wantAlgs []string
+		mode   tlsconfig.Mode
+		groups []string
 	}{
-		{webapp.ModeClassical, 1, []string{pqc.AlgRSAPSS3072}},
-		{webapp.ModeHybrid, 2, []string{pqc.AlgRSAPSS3072, pqc.AlgMLDSA65}},
-		{webapp.ModePQCOnly, 1, []string{pqc.AlgMLDSA65}},
+		{tlsconfig.ModeClassical, []string{"X25519", "P-256"}},
+		{tlsconfig.ModePQC, []string{"X25519MLKEM768"}},
 	} {
 		t.Run(string(tc.mode), func(t *testing.T) {
 			ts := httptest.NewServer(newServer(t, tc.mode).Handler())
@@ -63,149 +59,81 @@ func TestInfoReportsModeAndKeys(t *testing.T) {
 			if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
 				t.Fatal(err)
 			}
-			if info.Mode != string(tc.mode) {
-				t.Fatalf("mode: got %s want %s", info.Mode, tc.mode)
+			if info.TLSMode != string(tc.mode) {
+				t.Errorf("tls_mode: got %s want %s", info.TLSMode, tc.mode)
 			}
-			if got, want := len(info.PublicKeys), tc.wantSigs; got != want {
-				t.Fatalf("public keys: got %d want %d", got, want)
+			if fmt.Sprint(info.TLSGroups) != fmt.Sprint(tc.groups) {
+				t.Errorf("tls_groups: got %v want %v", info.TLSGroups, tc.groups)
 			}
-			for i, alg := range tc.wantAlgs {
-				if info.PublicKeys[i].Alg != alg {
-					t.Fatalf("alg[%d]: got %s want %s", i, info.PublicKeys[i].Alg, alg)
-				}
+			if info.Country != webapp.Country || info.Population <= 0 {
+				t.Errorf("info body looks wrong: %+v", info)
 			}
 		})
 	}
 }
 
-func TestSignAndVerifyLocally(t *testing.T) {
-	for _, mode := range []webapp.Mode{webapp.ModeClassical, webapp.ModeHybrid, webapp.ModePQCOnly} {
-		t.Run(string(mode), func(t *testing.T) {
-			ts := httptest.NewServer(newServer(t, mode).Handler())
-			defer ts.Close()
-
-			doc := []byte("migration e2e doc " + string(mode))
-
-			resp, err := http.Post(ts.URL+"/sign", "application/octet-stream", bytes.NewReader(doc))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("sign: %s", resp.Status)
-			}
-			envBytes, err := io.ReadAll(resp.Body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			env, err := envelope.Unmarshal(envBytes)
-			if err != nil {
-				t.Fatalf("envelope: %v", err)
-			}
-
-			// Fetch /info, then each pubkey.
-			ri, err := http.Get(ts.URL + "/info")
-			if err != nil {
-				t.Fatal(err)
-			}
-			var info webapp.InfoResponse
-			if err := json.NewDecoder(ri.Body).Decode(&info); err != nil {
-				t.Fatal(err)
-			}
-			ri.Body.Close()
-
-			prov, _ := pqc.Get("stdlib")
-			for i, pref := range info.PublicKeys {
-				rp, err := http.Get(ts.URL + "/pubkeys/" + pref.Kid)
-				if err != nil {
-					t.Fatal(err)
-				}
-				pub, _ := io.ReadAll(rp.Body)
-				rp.Body.Close()
-				if envelope.KeyID(pub) != pref.Kid {
-					t.Fatalf("pubkey %s does not hash to kid", pref.Kid)
-				}
-				s, err := prov.Signature(pref.Alg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				rec := env.Sigs[i]
-				if err := s.Verify(pub, doc, []byte(rec.Ctx), rec.Sig); err != nil {
-					t.Fatalf("verify %s: %v", pref.Alg, err)
-				}
-			}
-		})
-	}
-}
-
-func TestSignRejectsEmpty(t *testing.T) {
-	ts := httptest.NewServer(newServer(t, webapp.ModeClassical).Handler())
+func TestSetInfoBoundsAndAccumulation(t *testing.T) {
+	ts := httptest.NewServer(newServer(t, tlsconfig.ModeClassical).Handler())
 	defer ts.Close()
-	resp, err := http.Post(ts.URL+"/sign", "application/octet-stream", bytes.NewReader(nil))
+
+	do := func(delta int64) (*http.Response, []byte) {
+		body, _ := json.Marshal(webapp.SetInfoRequest{Delta: delta})
+		resp, err := http.Post(ts.URL+"/setinfo", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, data
+	}
+
+	// delta below minimum → 400
+	if r, _ := do(webapp.MinDelta - 1); r.StatusCode != http.StatusBadRequest {
+		t.Errorf("delta=%d: got %s, want 400", webapp.MinDelta-1, r.Status)
+	}
+	// delta above maximum → 400
+	if r, _ := do(webapp.MaxDelta + 1); r.StatusCode != http.StatusBadRequest {
+		t.Errorf("delta=%d: got %s, want 400", webapp.MaxDelta+1, r.Status)
+	}
+	// negative → 400
+	if r, _ := do(-5); r.StatusCode != http.StatusBadRequest {
+		t.Errorf("negative delta: got %s, want 400", r.Status)
+	}
+
+	// Two valid updates accumulate.
+	var out1, out2 webapp.SetInfoResponse
+	r, body := do(webapp.MinDelta)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("delta=%d: %s", webapp.MinDelta, r.Status)
+	}
+	if err := json.Unmarshal(body, &out1); err != nil {
+		t.Fatal(err)
+	}
+	r, body = do(webapp.MaxDelta)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("delta=%d: %s", webapp.MaxDelta, r.Status)
+	}
+	if err := json.Unmarshal(body, &out2); err != nil {
+		t.Fatal(err)
+	}
+	if out2.Before != out1.After {
+		t.Errorf("second call did not start from first call's result: %d vs %d",
+			out2.Before, out1.After)
+	}
+	if out2.After-out1.Before != webapp.MinDelta+webapp.MaxDelta {
+		t.Errorf("accumulation off: before=%d after=%d",
+			out1.Before, out2.After)
+	}
+}
+
+func TestSetInfoRejectsBadJSON(t *testing.T) {
+	ts := httptest.NewServer(newServer(t, tlsconfig.ModeClassical).Handler())
+	defer ts.Close()
+	resp, err := http.Post(ts.URL+"/setinfo", "application/json", strings.NewReader(`{"delta":15,"extra":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %s", resp.Status)
-	}
-}
-
-func TestPubkeyUnknownKidReturns404(t *testing.T) {
-	ts := httptest.NewServer(newServer(t, webapp.ModeClassical).Handler())
-	defer ts.Close()
-	resp, err := http.Get(ts.URL + "/pubkeys/does-not-exist")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404, got %s", resp.Status)
-	}
-}
-
-func TestKeysPersistAcrossInstances(t *testing.T) {
-	dir := t.TempDir()
-	mk := func() *webapp.Server {
-		t.Helper()
-		s, err := webapp.New(webapp.Config{
-			Mode:     webapp.ModeHybrid,
-			CertType: tlsconfig.CertECDSAP256,
-			KeyDir:   dir,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
-	a := mk()
-	b := mk()
-
-	ia := httptest.NewServer(a.Handler())
-	defer ia.Close()
-	ib := httptest.NewServer(b.Handler())
-	defer ib.Close()
-
-	getKids := func(url string) []string {
-		resp, err := http.Get(url + "/info")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		var info webapp.InfoResponse
-		if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
-			t.Fatal(err)
-		}
-		kids := []string{}
-		for _, p := range info.PublicKeys {
-			kids = append(kids, p.Kid)
-		}
-		return kids
-	}
-	ka, kb := getKids(ia.URL), getKids(ib.URL)
-	if len(ka) != len(kb) {
-		t.Fatalf("instance key counts differ: %v vs %v", ka, kb)
-	}
-	for i := range ka {
-		if ka[i] != kb[i] {
-			t.Errorf("kid[%d] differs across instances: %s vs %s", i, ka[i], kb[i])
-		}
+		t.Errorf("unknown field: got %s, want 400", resp.Status)
 	}
 }

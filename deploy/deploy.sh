@@ -31,12 +31,10 @@ minikube image load "$IMAGE"
 say "3. apply manifests"
 kubectl apply -f "$REPO_ROOT/deploy/00-namespace.yaml"
 kubectl apply -f "$REPO_ROOT/deploy/10-webapp-classical.yaml"
-kubectl apply -f "$REPO_ROOT/deploy/20-webapp-hybrid.yaml"
 kubectl apply -f "$REPO_ROOT/deploy/30-webapp-pqc.yaml"
 
 say "4. wait for rollouts"
 kubectl -n "$NS" rollout status deploy/webapp-classical --timeout=120s
-kubectl -n "$NS" rollout status deploy/webapp-hybrid    --timeout=120s
 kubectl -n "$NS" rollout status deploy/webapp-pqc       --timeout=120s
 
 say "5. pods and services"
@@ -45,11 +43,13 @@ kubectl -n "$NS" get pods,svc -o wide
 MK_IP="$(minikube ip)"
 cat <<EOF
 
-The three deployments are live. Reach them at:
+The two deployments are live. Reach them at:
 
-  classical:  https://${MK_IP}:30443   (X25519 only, RSA-PSS-3072 signing)
-  hybrid:     https://${MK_IP}:30444   (X25519MLKEM768 + fallback, dual-signing)
-  pqc-only:   https://${MK_IP}:30445   (X25519MLKEM768 only, ML-DSA-65 signing)
+  classical: https://${MK_IP}:30443    (TLS 1.3 X25519/P-256, RSA-3072 cert)
+  pqc:       https://${MK_IP}:30445    (TLS 1.3 X25519MLKEM768 only, RSA-3072 cert)
+
+On macOS with the docker driver the NodePort IP is not routable; use
+'make demo' which wraps the services in kubectl port-forward.
 
 Run the demo:
   deploy/demo.sh

@@ -6,8 +6,9 @@
 FROM golang:1.25 AS build
 WORKDIR /src
 
-# Download modules first so layer caching survives source edits.
-COPY go.mod go.sum ./
+# Copy go.mod first for layer caching. No go.sum: this module has zero
+# third-party dependencies (all crypto comes from the stdlib).
+COPY go.mod ./
 RUN go mod download
 
 COPY . .

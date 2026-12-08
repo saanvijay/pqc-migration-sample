@@ -448,25 +448,27 @@ Specific metrics worth adding:
 
 ## 15. What this codebase proves and what it does not
 
-What [DESIGN.md](DESIGN.md) + the sample code in this repo *do*
-demonstrate:
+This repo demonstrates the **TLS slice** of the migration only:
 
-- The core structural pattern — a two-interface provider abstraction
-  that holds classical and PQC algorithms behind the same shape.
-- The dual-signature envelope and the three verification policies
-  (`any` / `all` / `pqc-required`) that correspond to migration phases.
-- The hybrid TLS handshake with a working `--hybrid-only` mode for
-  end-state assertion, and a demo script that verifies a hybrid-only
-  client is cleanly rejected by the classical deployment.
-- The cross-backend conformance pattern for proving an abstraction is
-  not accidentally bound to one implementation.
+- A tiny HTTPS REST API (`/info` + `/setinfo`) served over TLS 1.3.
+- A classical deployment (`X25519`, `P-256` KEM; RSA-3072 cert) and a
+  PQC deployment (`X25519MLKEM768` KEM only; **same** RSA-3072 cert).
+- A demo that asserts (i) the API is byte-identical on both, (ii) a
+  hybrid-only client is cleanly rejected by the classical deployment,
+  and (iii) the PQC deployment accepts it. See
+  [DESIGN.md](DESIGN.md) for the TLS design and
+  [DEPLOYMENT.md](DEPLOYMENT.md) for the Kubernetes mechanics.
 
-What the sample *does not* carry, and what a real migration project
-must add:
+What the sample *does not* carry, but what a real migration project
+must still address — this whole document is the playbook for:
 
-- PKI/X.509 for ML-DSA signatures.
-- Revocation, timestamping, long-term validation (LTV) of signatures.
-- HSM / cloud-KMS integration beyond the extension point.
+- The signature axis (§6) — document signing, JWTs, release artifacts,
+  anything that uses digital signatures. Separate from TLS.
+- The hashing axis (§10) — mostly a "keep SHA-2, kill SHA-1" story.
+- A PQC server-certificate migration (§7.3) — blocked on PQC-capable
+  CAs and stdlib TLS stacks accepting ML-DSA handshake signatures.
+- PKI/X.509 and revocation for PQC keys.
+- HSM / cloud-KMS integration.
 - The CBOM tooling and dashboards described in §4.
 - Standards-bound protocol profiles (CMS, JWS, SAML).
 - Change-management for the 2–3 year cutover window.
