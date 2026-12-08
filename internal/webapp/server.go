@@ -6,6 +6,7 @@ package webapp
 
 import (
 	"crypto/tls"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,9 @@ import (
 
 	"github.com/saanvijay/pqc-migration-sample/internal/tlsconfig"
 )
+
+//go:embed demo.html
+var demoHTML []byte
 
 // Config is the webapp's deployment-time configuration.
 type Config struct {
@@ -75,6 +79,7 @@ func New(cfg Config) (*Server, error) {
 // through httptest without opening a real socket.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.demo)
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /info", s.getInfo)
 	mux.HandleFunc("POST /setinfo", s.setInfo)
@@ -127,6 +132,12 @@ type SetInfoResponse struct {
 }
 
 // --- handlers ---
+
+func (s *Server) demo(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(demoHTML)
+}
 
 func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain")

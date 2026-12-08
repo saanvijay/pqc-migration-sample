@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>pqc-migration-sample</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root { color-scheme: light dark; --fg:#111; --muted:#6b7280; --bg:#fafafa; --card:#fff; --border:#e5e7eb; --code:#f3f4f6; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#e5e7eb; --muted:#9ca3af; --bg:#0b0f14; --card:#111827; --border:#1f2937; --code:#1f2937; }
+  }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.5 -apple-system, system-ui, sans-serif; margin: 0; padding: 2rem 1rem; background: var(--bg); color: var(--fg); }
+  main { max-width: 44rem; margin: 0 auto; }
+  h1 { font-size: 1.4rem; margin: 0 0 .25rem; display: flex; gap: .6rem; align-items: center; }
+  h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+  .pill { display: inline-block; padding: .15rem .6rem; border-radius: 999px; font-size: .78rem; font-weight: 600; letter-spacing: .02em; }
+  .pill.classical { background: #fef3c7; color: #92400e; }
+  .pill.pqc { background: #d1fae5; color: #065f46; }
+  .pill.unknown { background: var(--code); color: var(--muted); }
+  .muted { color: var(--muted); font-size: .9rem; margin-top: .25rem; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.25rem; margin: 1rem 0; }
+  button { font: inherit; font-weight: 500; padding: .5rem .9rem; border: 1px solid var(--border); background: var(--card); color: var(--fg); border-radius: 6px; cursor: pointer; }
+  button:hover { background: var(--code); }
+  .row { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; }
+  .row + .row { margin-top: .75rem; }
+  label { display: flex; align-items: center; gap: .5rem; font-weight: 500; }
+  input[type=range] { flex: 1; min-width: 10rem; accent-color: #0ea5e9; }
+  output { font-variant-numeric: tabular-nums; min-width: 1.5rem; display: inline-block; text-align: right; }
+  pre { background: var(--code); padding: .9rem 1rem; border-radius: 6px; overflow: auto; font-size: 12.5px; margin: 0; white-space: pre-wrap; word-break: break-word; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; background: var(--code); padding: .1rem .35rem; border-radius: 3px; }
+  .status { font-variant-numeric: tabular-nums; }
+  .ok { color: #059669; }
+  .err { color: #dc2626; }
+  footer { margin-top: 2rem; color: var(--muted); font-size: .85rem; line-height: 1.6; }
+  footer code { background: transparent; padding: 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>pqc-migration-sample <span id="mode-badge" class="pill unknown">…</span></h1>
+  <div class="muted">connected to <code id="origin"></code></div>
+
+  <div class="card">
+    <h2>read</h2>
+    <div class="row">
+      <button id="get-info">GET /info</button>
+      <button id="get-health">GET /healthz</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>write</h2>
+    <div class="row">
+      <label>delta <output id="delta-val">15</output></label>
+      <input id="delta" type="range" min="10" max="20" value="15">
+    </div>
+    <div class="row">
+      <button id="post-setinfo">POST /setinfo</button>
+      <span class="muted">bounds: 10–20</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>response</h2>
+    <div class="muted status" id="status">(nothing yet)</div>
+    <pre id="out">—</pre>
+  </div>
+
+  <footer>
+    Open the other deployment in a second tab to compare:
+    <a href="https://localhost:18443/">localhost:18443</a> (classical) ·
+    <a href="https://localhost:18445/">localhost:18445</a> (pqc).<br>
+    The negotiated KEM is in <code>/info</code> as <code>tls_groups</code>.
+    In Chrome the lock-icon panel also shows it under <em>Connection is secure → more info → Technical details</em>.
+  </footer>
+</main>
+
+<script>
+  const out = document.getElementById('out');
+  const statusEl = document.getElementById('status');
+  const delta = document.getElementById('delta');
+  const deltaVal = document.getElementById('delta-val');
+  const badge = document.getElementById('mode-badge');
+  document.getElementById('origin').textContent = location.origin;
+  delta.oninput = () => deltaVal.textContent = delta.value;
+
+  function paintMode(mode) {
+    badge.textContent = mode || 'unknown';
+    badge.className = 'pill ' + (mode === 'classical' || mode === 'pqc' ? mode : 'unknown');
+  }
+
+  async function call(method, path, body) {
+    const opts = { method };
+    if (body !== undefined) {
+      opts.headers = { 'content-type': 'application/json' };
+      opts.body = JSON.stringify(body);
+    }
+    statusEl.textContent = method + ' ' + path + ' …';
+    statusEl.className = 'muted status';
+    try {
+      const r = await fetch(path, opts);
+      const text = await r.text();
+      let pretty = text;
+      try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+      out.textContent = pretty || '(empty body)';
+      statusEl.textContent = method + ' ' + path + ' → ' + r.status + ' ' + r.statusText;
+      statusEl.className = 'status ' + (r.ok ? 'ok' : 'err');
+      return r.ok ? JSON.parse(text) : null;
+    } catch (e) {
+      out.textContent = String(e);
+      statusEl.textContent = method + ' ' + path + ' → network error';
+      statusEl.className = 'status err';
+      return null;
+    }
+  }
+
+  document.getElementById('get-info').onclick = async () => {
+    const info = await call('GET', '/info');
+    if (info && info.tls_mode) paintMode(info.tls_mode);
+  };
+  document.getElementById('get-health').onclick = () => call('GET', '/healthz');
+  document.getElementById('post-setinfo').onclick =
+    () => call('POST', '/setinfo', { delta: Number(delta.value) });
+
+  // populate badge on load (no network error shown if this fails — it's just cosmetic)
+  (async () => {
+    try {
+      const r = await fetch('/info');
+      if (r.ok) { const info = await r.json(); if (info.tls_mode) paintMode(info.tls_mode); }
+    } catch {}
+  })();
+</script>
+</body>
+</html>
